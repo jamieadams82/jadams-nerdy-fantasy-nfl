@@ -1,0 +1,20 @@
+# Cyberpunk theme for the J-Adams Nerdy Fantasy NFL App
+[theme]
+base = "dark"
+primaryColor = "#ff2a6d"            # neon pink: buttons, selected filters, active tab
+backgroundColor = "#0d0221"         # near-black purple
+secondaryBackgroundColor = "#1b0b3b" # inputs, table headers
+textColor = "#e8e6ff"
+linkColor = "#00e5ff"               # neon cyan
+borderColor = "#3a2a66"
+showWidgetBorder = true
+baseRadius = "small"
+font = "'Chakra Petch':https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@400;500;600&display=swap"
+headingFont = "Orbitron:https://fonts.googleapis.com/css2?family=Orbitron:wght@600;800&display=swap"
+codeFont = "'Share Tech Mono':https://fonts.googleapis.com/css2?family=Share+Tech+Mono&display=swap"
+chartCategoricalColors = ["#00aacc", "#ff2a6d", "#a89a00", "#a970ff", "#22a83c"]
+
+[theme.sidebar]
+backgroundColor = "#14062e"
+secondaryBackgroundColor = "#1f0d45"
+borderColor = "#3a2a66"
