@@ -1,6 +1,7 @@
 # J-Adams Nerdy Fantasy NFL App – Streamlit app
 # Run locally:   streamlit run app.py
 
+import hashlib
 from datetime import date
 
 import pandas as pd
@@ -44,8 +45,16 @@ def style(fig: go.Figure, height: int = 380) -> go.Figure:
 # Data loading (cached for 10 minutes so filters don't re-hit the API)
 # ---------------------------------------------------------------------------
 
+def _data_code_version() -> str:
+    """Fingerprint of sleeper_data.py, so saved results are thrown away whenever the data code changes."""
+    try:
+        return hashlib.md5(open(sd.__file__, "rb").read()).hexdigest()
+    except Exception:
+        return "unknown"
+
+
 @st.cache_data(ttl=600, show_spinner=False)
-def load(usernames: tuple[str, ...], seasons: tuple[int, ...], all_play: bool):
+def load(usernames: tuple[str, ...], seasons: tuple[int, ...], all_play: bool, code_version: str):
     return sd.build_dataset(usernames, seasons, all_play)
 
 
@@ -103,7 +112,12 @@ if not query or not query[0]:
 
 season_label = "-".join(map(str, sorted({query[1][0], query[1][-1]})))
 with st.spinner(f"Pulling {season_label} leagues from Sleeper…"):
-    my_teams, standings, users, errors, my_weeks = load(*query)
+    result = load(*query, _data_code_version())
+if len(result) != 5:
+    st.error("The app files are out of step: **sleeper_data.py** is an older version than **app.py**. "
+             "Upload the latest sleeper_data.py (and app.py) together, then reboot the app.")
+    st.stop()
+my_teams, standings, users, errors, my_weeks = result
 
 for err in errors:
     st.warning(err)
