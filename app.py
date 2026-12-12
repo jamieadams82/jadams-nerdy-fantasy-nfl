@@ -9,7 +9,13 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+import importlib
+
 import sleeper_data as sd
+
+EXPECTED_DATA_VERSION = "2026-12-12.2"
+if getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSION:
+    sd = importlib.reload(sd)  # the server may still hold an old copy in memory: load the file again
 
 st.set_page_config(page_title="J-Adams Nerdy Fantasy NFL App", page_icon="🏈", layout="wide")
 
@@ -113,9 +119,17 @@ if not query or not query[0]:
 season_label = "-".join(map(str, sorted({query[1][0], query[1][-1]})))
 with st.spinner(f"Pulling {season_label} leagues from Sleeper…"):
     result = load(*query, _data_code_version())
-if len(result) != 5:
+if len(result) != 5 or getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSION:
+    import os
+    try:
+        size = f"{os.path.getsize(sd.__file__) / 1024:.0f} KB"
+    except Exception:
+        size = "unknown size"
     st.error("The app files are out of step: **sleeper_data.py** is an older version than **app.py**. "
-             "Upload the latest sleeper_data.py (and app.py) together, then reboot the app.")
+             "Upload the latest sleeper_data.py next to app.py (not inside a subfolder), commit, then "
+             "reboot the app.")
+    st.caption(f"The app is reading `{sd.__file__}` ({size}, version "
+               f"{getattr(sd, 'DATA_VERSION', 'none')}). The latest is about 45 KB, version {EXPECTED_DATA_VERSION}.")
     st.stop()
 my_teams, standings, users, errors, my_weeks = result
 
