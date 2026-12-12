@@ -24,6 +24,9 @@ import time
 import pandas as pd
 import requests
 
+# Bumped whenever this file's outputs change; app.py checks it matches.
+DATA_VERSION = "2026-12-12.2"
+
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
 EXCLUDE_NAME_TEXT = "playoff"  # leagues whose name contains this are left out entirely
