@@ -17,13 +17,13 @@ st.set_page_config(page_title="J-Adams Nerdy Fantasy NFL App", page_icon="🏈",
 # colour-blind separation). Colour follows the user, never their rank.
 SERIES = ["#00aacc", "#ff2a6d", "#a89a00", "#a970ff", "#22a83c"]  # cyan, pink, yellow, violet, green
 BG, INK, MUTED, GRID = "#0d0221", "#e8e6ff", "#b3acd6", "rgba(0,229,255,0.12)"
-PLAYOFF_ORDER = ["Qualified", "Clinched", "In position", "Chasing", "Eliminated", "Missed playoffs", "Not started"]
+PLAYOFF_ORDER = ["Qualified", "Clinched", "In position", "Chasing", "Missed playoffs", "Not started", "No playoffs"]
 TIER_ORDER = ["1st place", "Playoff spot", "In the hunt", "Mid-table", "Bottom quarter"]
 TIER_COLOURS = ["#5ce1f5", "#00c4e0", "#00a3bd", "#00829a", "#006478"]  # one hue: brightest = best
 POS, NEG, NEUTRAL = "#00aacc", "#ff2a6d", "#6f6690"
 # League formats keep a fixed colour each (same validated palette, fixed order)
-FORMAT_ORDER = ["Redraft", "Keeper", "Dynasty", "Unknown"]
-FORMAT_COLOURS = dict(zip(FORMAT_ORDER, ["#00aacc", "#ff2a6d", "#a89a00", "#a970ff"]))
+FORMAT_ORDER = ["Redraft", "Keeper", "Dynasty", "Chopped", "Unknown"]
+FORMAT_COLOURS = dict(zip(FORMAT_ORDER, ["#00aacc", "#ff2a6d", "#a89a00", "#a970ff", "#22a83c"]))
 DIM = "#3a2a66"  # other teams, drawn behind the searched ones
 
 
@@ -75,9 +75,9 @@ with st.sidebar:
             default=[default_season, default_season - 1], key="multi_seasons",
             help="Choose two or more to see trends in the Seasons tab. More seasons take longer to load.",
         ))) or (default_season,)
-    all_play = st.checkbox("Calculate weekly metrics", key="all_play",
-                           help="All-play, expected wins and strength of schedule. Fetches every week's "
-                                "matchups, so it's slower with lots of leagues.")
+    all_play = st.checkbox("Load gameweek data", key="all_play", value=True,
+                           help="Week-by-week results (Gameweeks tab), all-play, expected wins and strength "
+                                "of schedule. Fetches every week's matchups, so it's slower with lots of leagues.")
     if st.button("Load leagues", type="primary", width="stretch"):
         names = tuple(dict.fromkeys(n.strip() for n in raw.replace(",", "\n").splitlines() if n.strip()))
         st.session_state["query"] = (names, seasons, all_play)
@@ -103,7 +103,7 @@ if not query or not query[0]:
 
 season_label = "-".join(map(str, sorted({query[1][0], query[1][-1]})))
 with st.spinner(f"Pulling {season_label} leagues from Sleeper…"):
-    my_teams, standings, users, errors = load(*query)
+    my_teams, standings, users, errors, my_weeks = load(*query)
 
 for err in errors:
     st.warning(err)
@@ -128,6 +128,12 @@ with st.sidebar:
     st.header("Filters")
     f_season = multiselect("Season", "season", sorted(my_teams["season"].unique(), reverse=True)) \
         if my_teams["season"].nunique() > 1 else []
+    _weeks = [int(w) for w in sorted(my_weeks["gameweek"].unique())] if not my_weeks.empty else []
+    f_week = st.multiselect(
+        "Gameweek", _weeks, default=_weeks, placeholder="Choose gameweeks", disabled=my_weeks.empty,
+        format_func=lambda w: f"Week {w}",
+        help="Filters the week-by-week data in the Gameweeks tab. Season tables and totals always cover "
+             "the whole season." if not my_weeks.empty else "Tick 'Load gameweek data' and load again.")
     f_user = multiselect("User", "username")
     # League picker: one entry per league (the year is added when several seasons are loaded)
     _multi_season = my_teams["season"].nunique() > 1
@@ -138,13 +144,13 @@ with st.sidebar:
                      .set_index("league_id")["label"])
     f_league = st.multiselect("League", list(_league_names.index), default=[], placeholder="All",
                               format_func=lambda i: _league_names[i])
-    f_format = multiselect("League format", "league_format", ["Redraft", "Keeper", "Dynasty", "Unknown"])
+    f_format = multiselect("League format", "league_format", FORMAT_ORDER)
     f_style = multiselect("Draft style", "draft_style")
     f_scoring = multiselect("Scoring", "scoring_format")
     f_qb = multiselect("QB format", "qb_format", ["1QB", "Superflex", "2QB"])
     f_size = multiselect("League size", "league_size_band", ["Small (≤8)", "Standard (10-12)", "Large (13+)"])
-    f_qual = multiselect("Qualified for playoffs", "qualified_for_playoffs", ["Yes", "No"])
-    f_clinch = multiselect("Clinched playoffs", "clinched_playoffs", ["Yes", "No", "N/A"])
+    f_qual = multiselect("Qualified for playoffs", "qualified_for_playoffs", ["Yes", "No", "N/A"])
+    f_clinch = multiselect("Clinched playoffs", "clinched_playoffs", ["Yes", "No", sd.NOT_CHECKED, "N/A"])
     f_pstatus = multiselect("Playoff status", "playoff_status", PLAYOFF_ORDER)
     f_bye = multiselect("Automatic bye", "automatic_bye", ["Yes", "No"])
     f_tier = multiselect("Standing", "standing_tier", TIER_ORDER)
@@ -183,8 +189,11 @@ games = w + l + t
 n_leagues = df["league_id"].nunique()
 n_first = df.loc[df["current_position"] == 1, "league_id"].nunique()
 n_bye = df.loc[df["automatic_bye"] == "Yes", "league_id"].nunique()
-n_qualified = df.loc[df["qualified_for_playoffs"] == "Yes", "league_id"].nunique()
-n_clinched = df.loc[df["clinched_playoffs"] == "Yes", "league_id"].nunique()
+std_rows = df[df["competition"] == "Standard"]
+n_std = std_rows["league_id"].nunique()                   # Standard leagues
+n_std_teams = len(std_rows)                                # Standard teams (one per user per league)
+n_qualified = std_rows.loc[std_rows["qualified_for_playoffs"] == "Yes", "league_id"].nunique()
+n_clinched_teams = int((std_rows["clinched_playoffs"] == "Yes").sum())
 
 # Row 1: overall results
 k = st.columns(4)
@@ -199,17 +208,18 @@ p = st.columns(4)
 p[0].metric("Automatic byes", f"{n_bye} of {n_leagues}",
             help="Leagues where a searched team is currently 1st or 2nd in the standings.")
 p[0].caption(f"{n_bye / n_leagues:.0%} of leagues")
-p[1].metric("Qualified for playoffs", f"{n_qualified} of {n_leagues}",
-            help="Leagues where a searched team is in a playoff place right now (or in Sleeper's playoff "
-                 "bracket once it exists). Mid-season this can still change.")
-p[1].caption(f"{n_qualified / n_leagues:.0%} of leagues")
-std = df[df["competition"] == "Standard"]
-n_std = std["league_id"].nunique()
-p[2].metric("Clinched playoffs", f"{n_clinched} of {n_std}" if n_std else "–",
-            help="Standard competitions only. Leagues where it is mathematically impossible for a searched "
-                 "team NOT to make the playoffs, even if it loses every remaining game. Possible ties count "
-                 "against it, and a week still being played counts as not played.")
-p[2].caption(f"{n_clinched / n_std:.0%} of Standard leagues" if n_std else "No Standard leagues in view")
+p[1].metric("Qualified for playoffs", f"{n_qualified} of {n_std}" if n_std else "–",
+            help="Standard competitions only. Leagues where a searched team is in a playoff place right now "
+                 "(or in Sleeper's playoff bracket once it exists). Mid-season this can still change.")
+p[1].caption(f"{n_qualified / n_std:.0%} of Standard leagues" if n_std else "No Standard leagues in view")
+n_unchecked = int((std_rows["clinched_playoffs"] == sd.NOT_CHECKED).sum())
+p[2].metric("Teams clinched playoffs", f"{n_clinched_teams} of {n_std_teams}" if n_std_teams else "–",
+            help="Standard competitions only. Counts teams (one per user per league) that can't miss the "
+                 "playoffs whatever happens in the remaining fixtures: every win / loss / draw combination is "
+                 f"checked. Only checked once a league has {sd.CLINCH_MAX_WEEKS_LEFT} or fewer regular-season "
+                 "weeks left. Teams level on record across the cut-off count as not safe.")
+p[2].caption((f"{n_clinched_teams / n_std_teams:.0%} of Standard teams" if n_std_teams else "No Standard leagues in view")
+             + (f" · {n_unchecked} not checked yet" if n_unchecked else ""))
 ss = df[df["competition"] == "Summer Slam"]
 n_ss = ss["league_id"].nunique()
 n_ss_adv = ss.loc[ss["summer_slam_advancing"] == "Yes", "league_id"].nunique()
@@ -217,7 +227,17 @@ p[3].metric("Summer Slam advancing", f"{n_ss_adv} of {n_ss}" if n_ss else "–",
             help="Summer Slam leagues where a searched team is currently 1st or 2nd (ranked by points for).")
 p[3].caption(f"{n_ss_adv / n_ss:.0%} of Summer Slam leagues" if n_ss else "No Summer Slam leagues in view")
 
-tab_names = ["My leagues", "Charts", "League table", "Compare users"] + (["Seasons"] if multi_season else []) + ["Export"]
+# Gameweek rows that match the sidebar filters (same users and leagues as the season view)
+wk = my_weeks
+if not wk.empty:
+    keep = set(zip(df["username"], df["league_id"]))
+    wk = wk[[k in keep for k in zip(wk["username"], wk["league_id"])]]
+    wk = wk[wk["gameweek"].isin(f_week)]  # every week is selected by default
+    wk = wk.assign(league_label=wk["league_name"] + ((" (" + wk["season"].astype(str) + ")")
+                                                      if multi_season else ""))
+
+tab_names = (["My leagues", "Gameweeks", "Charts", "League table", "Compare users"]
+             + (["Seasons"] if multi_season else []) + ["Export"])
 tabs = dict(zip(tab_names, st.tabs(tab_names)))
 tab_leagues, tab_charts, tab_league, tab_users, tab_export = (
     tabs["My leagues"], tabs["Charts"], tabs["League table"], tabs["Compare users"], tabs["Export"])
@@ -270,6 +290,79 @@ with tab_leagues:
     st.caption("Positions rank by wins (ties count half), then points for. Summer Slam leagues rank by "
                "points for. Leagues using head-to-head or other tiebreakers in Sleeper may order tied "
                "teams differently.")
+
+# ---------------------------------------------------------------------------
+# Tab: gameweeks (row-level, one row per team per week)
+# ---------------------------------------------------------------------------
+
+with tabs["Gameweeks"]:
+    if my_weeks.empty:
+        st.info("Tick **Load gameweek data** in the sidebar and press **Load leagues** to see week-by-week results.")
+    elif wk.empty:
+        st.info("No gameweeks match these filters.")
+    else:
+        fin = wk[wk["week_status"] == "Final"]
+        gw, gl, gt = (fin["result"] == "W").sum(), (fin["result"] == "L").sum(), (fin["result"] == "T").sum()
+        gg = gw + gl + gt
+        g = st.columns(4)
+        g[0].metric("Weekly record", f"{gw}-{gl}" + (f"-{gt}" if gt else ""),
+                    help="Head-to-head results in the selected gameweeks (finished weeks only).")
+        g[1].metric("Win %", f"{(gw + 0.5 * gt) / gg:.1%}" if gg else "–")
+        g[2].metric("Avg points", f"{fin['points'].mean():.1f}" if len(fin) else "–",
+                    help="Average score per team-week in the selected gameweeks.")
+        g[3].metric("Top score of the week", int((fin["top_score_of_week"] == "Yes").sum()),
+                    help="Times a searched team was the highest scorer in its league that week.")
+        if len(fin):
+            g[3].caption(f"Beat the league median {(fin['beat_median'] == 'Yes').mean():.0%} of the time")
+
+        if len(fin):
+            st.subheader("Results by gameweek")
+            res = (fin.groupby(["gameweek", "result"]).size().unstack(fill_value=0)
+                     .reindex(columns=["W", "L", "T"], fill_value=0))
+            res.index = res.index.astype(int)
+            fig = go.Figure()
+            for code, name, colour in [("W", "Wins", POS), ("L", "Losses", NEG), ("T", "Ties", "#a970ff")]:
+                if res[code].sum() == 0:
+                    continue
+                fig.add_bar(name=name, x=[f"Wk {w}" for w in res.index], y=res[code],
+                            marker=dict(color=colour, line=dict(color=BG, width=2)),
+                            text=[str(v) if v else "" for v in res[code]], textposition="inside",
+                            insidetextanchor="middle", textfont=dict(color=BG, size=13, weight="bold"),
+                            hovertemplate=f"%{{x}} · {name}: %{{y}}<extra></extra>")
+            style(fig, 340)
+            fig.update_layout(barmode="stack", legend_traceorder="normal", bargap=0.3)
+            fig.update_yaxes(title="Team-weeks", dtick=1 if res.sum(axis=1).max() <= 10 else None)
+            fig.update_xaxes(title=None, type="category")
+            st.plotly_chart(fig, width="stretch")
+
+        st.subheader("Gameweek data")
+        show = wk.sort_values(["season", "gameweek", "league_label"], ascending=[False, False, True])
+        cols = (["username"] if multi_user else []) + [
+            "gameweek", "league_label", "team_name", "week_status", "points", "opponent_team",
+            "opponent_points", "result", "margin", "week_rank", "league_size", "top_score_of_week",
+            "beat_median", "all_play_week_wins", "week_avg_points", "pts_vs_week_avg_pct", "competition"]
+        st.dataframe(
+            show[cols], hide_index=True, width="stretch", height=min(640, 38 + 35 * len(show)),
+            column_config={
+                "username": "User", "gameweek": st.column_config.NumberColumn("Week", format="%d"),
+                "league_label": "League", "team_name": "Team", "week_status": "Status",
+                "points": st.column_config.NumberColumn("Points", format="%.2f"),
+                "opponent_team": "Opponent",
+                "opponent_points": st.column_config.NumberColumn("Opp points", format="%.2f"),
+                "result": "Result", "margin": st.column_config.NumberColumn("Margin", format="%+.2f"),
+                "week_rank": st.column_config.NumberColumn("Week rank", format="%d",
+                                                           help="Where the score ranked in the league that week"),
+                "league_size": st.column_config.NumberColumn("Teams", format="%d"),
+                "top_score_of_week": "Top score", "beat_median": "Beat median",
+                "all_play_week_wins": st.column_config.NumberColumn(
+                    "All-play wins", format="%d", help="Teams this score would have beaten that week"),
+                "week_avg_points": st.column_config.NumberColumn("League avg", format="%.2f"),
+                "pts_vs_week_avg_pct": st.column_config.NumberColumn("vs avg", format="%+.1f%%"),
+                "competition": "Competition",
+            },
+        )
+        st.caption("Upcoming weeks show the scheduled opponent. A week in progress shows live points "
+                   "and no result until it finishes.")
 
 # ---------------------------------------------------------------------------
 # Tab: charts
@@ -368,8 +461,9 @@ with tab_charts:
 
     with c4:
         st.subheader("Luck vs currently qualified")
-        luck_order = [x for x in ["Lucky", "Fair", "Unlucky", "Not applicable"] if x in set(df["luck"])]
-        lq = (df.groupby(["luck", "qualified_for_playoffs"]).size()
+        lq_src = df[df["qualified_for_playoffs"] != "N/A"]
+        luck_order = [x for x in ["Lucky", "Fair", "Unlucky", "Not applicable"] if x in set(lq_src["luck"])] or ["Fair"]
+        lq = (lq_src.groupby(["luck", "qualified_for_playoffs"]).size()
                 .reindex(pd.MultiIndex.from_product([luck_order, ["Yes", "No"]]), fill_value=0)
                 .rename("Teams").reset_index())
         lq.columns = ["Luck", "Qualified", "Teams"]
@@ -398,7 +492,8 @@ with tab_charts:
                          range=[0, max(1, ltot.max()) * 1.12])
         st.plotly_chart(fig, width="stretch")
         st.caption("Luck compares record with scoring: actual vs expected wins when all-play is on, otherwise "
-                   "standings position vs points-for rank. Summer Slam leagues show as Not applicable.")
+                   "standings position vs points-for rank. Standard competition leagues only, as "
+                   "qualification applies to them alone.")
 
     # Wins vs expected wins: full width underneath when all-play has been calculated
     if query[2] and df["wins_vs_expected"].notna().any():
@@ -569,11 +664,11 @@ if multi_season:
                         ties=("ties", "sum"), first_place=("current_position", lambda s: int((s == 1).sum())),
                         finish=("finish_percentile", "mean"),
                         qualified=("qualified_for_playoffs", lambda s: (s == "Yes").sum()),
-                        teams=("qualified_for_playoffs", "size"))
+                        teams=("qualified_for_playoffs", lambda s: (s != "N/A").sum()))
                    .reset_index())
         trend["win_pct"] = (trend["wins"] + 0.5 * trend["ties"]) / (
             trend["wins"] + trend["losses"] + trend["ties"]).where(lambda s: s > 0)
-        trend["playoff_rate"] = trend["qualified"] / trend["teams"]
+        trend["playoff_rate"] = trend["qualified"] / trend["teams"].where(trend["teams"] > 0)
         trend["season_label"] = trend["season"].astype(str)
         seasons_shown = sorted(trend["season_label"].unique())
 
@@ -619,7 +714,7 @@ if multi_season:
             },
         )
         st.caption("The current season is still in progress, so its playoff rate counts only teams "
-                   "that have qualified or clinched so far.")
+                   "currently in a playoff place.")
 
 # ---------------------------------------------------------------------------
 # Tab: export
@@ -633,3 +728,7 @@ with tab_export:
     full = standings[standings["league_id"].isin(df["league_id"])].drop(columns=["co_owner_ids"])
     st.download_button("Download full league tables (CSV)", full.to_csv(index=False).encode(),
                        f"sleeper_full_standings_{season_label}.csv", "text/csv")
+    if not wk.empty:
+        st.download_button("Download gameweek data (CSV)",
+                           wk.reindex(columns=sd.GAMEWEEK_COLUMNS).to_csv(index=False).encode(),
+                           f"sleeper_gameweeks_{season_label}.csv", "text/csv")

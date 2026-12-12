@@ -19,6 +19,8 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Iterable
 
+import time
+
 import pandas as pd
 import requests
 
@@ -43,7 +45,20 @@ def is_excluded(league_name: str | None) -> bool:
     return EXCLUDE_NAME_TEXT in _norm(league_name) or _norm(league_name) in _EXCLUDED
 MAX_WORKERS = 8 # Sleeper allows ~1000 calls/min; 8 parallel calls stays well inside that
 
+# One shared connection pool, with automatic retries for slow or dropped connections
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+_retry = Retry(
+    total=5, connect=5, read=5, status=5,
+    backoff_factor=0.6,                       # waits 0.6s, 1.2s, 2.4s, 4.8s… between attempts
+    status_forcelist=(429, 500, 502, 503, 504),
+    allowed_methods=("GET",),
+    respect_retry_after_header=True,
+)
 _session = requests.Session()
+_session.mount("https://", HTTPAdapter(max_retries=_retry, pool_connections=4, pool_maxsize=MAX_WORKERS * 2))
+TIMEOUT = (10, 30)  # seconds to connect, seconds to wait for data
 
 
 # ---------------------------------------------------------------------------
@@ -51,7 +66,7 @@ _session = requests.Session()
 # ---------------------------------------------------------------------------
 
 def sleeper_api(endpoint: str):
-    response = _session.get(f"{BASE_URL}/{endpoint}", timeout=30)
+    response = _session.get(f"{BASE_URL}/{endpoint}", timeout=TIMEOUT)
     response.raise_for_status()
     return response.json()
 
@@ -132,8 +147,8 @@ def competition(league_name: str | None) -> str:
 
 
 def league_format(settings: dict) -> str:
-    """CASE settings.type WHEN 0 'Redraft' WHEN 1 'Keeper' WHEN 2 'Dynasty'."""
-    return {0: "Redraft", 1: "Keeper", 2: "Dynasty"}.get(settings.get("type"), "Unknown")
+    """CASE settings.type WHEN 0 'Redraft' WHEN 1 'Keeper' WHEN 2 'Dynasty' WHEN 3 'Chopped' ELSE 'Unknown'."""
+    return {0: "Redraft", 1: "Keeper", 2: "Dynasty", 3: "Chopped"}.get(settings.get("type"), "Unknown")
 
 
 def draft_style(settings: dict) -> str:
@@ -229,9 +244,17 @@ def bracket_roster_ids(bracket: list[dict]) -> set[int]:
     return ids
 
 
+def has_playoffs(league: dict) -> bool:
+    """Sleeper uses playoff_week_start = 0 for leagues with no playoffs (e.g. season-long best ball)."""
+    return (league.get("settings", {}) or {}).get("playoff_week_start") != 0
+
+
 def regular_season_weeks(league: dict) -> int:
-    """Week number of the last regular-season week."""
-    return ((league.get("settings", {}) or {}).get("playoff_week_start") or 15) - 1
+    """Week number of the last regular-season week (week 17 for leagues with no playoffs)."""
+    pws = (league.get("settings", {}) or {}).get("playoff_week_start")
+    if pws == 0:
+        return 17
+    return (pws or 15) - 1
 
 
 def regular_season_start_week(league: dict) -> int:
@@ -293,6 +316,11 @@ def all_play(league: dict, nfl_state: dict) -> dict[int, dict]:
     opponents_played: dict[int, list[int]] = {}
     opponents_left: dict[int, list[int]] = {}
 
+    same_season = str(nfl_state.get("season")) == str(league.get("season"))
+    current_week = (int(nfl_state.get("week") or 0)
+                    if same_season and nfl_state.get("season_type") == "regular" else None)
+    weekly_rows: list[dict] = []  # one row per team per gameweek (row-level gameweek data)
+
     for week in range(regular_season_start_week(league), reg_weeks + 1):
         matchups = get_matchups(league["league_id"], week)
         if not matchups:
@@ -302,6 +330,9 @@ def all_play(league: dict, nfl_state: dict) -> dict[int, dict]:
             scores = {m["roster_id"]: (m.get("points") or 0) for m in matchups}
             if all(v == 0 for v in scores.values()):
                 continue
+            for rid, pts in scores.items():
+                weekly_rows.append({"gameweek": week, "roster_id": rid, "points": round(pts, 2),
+                                    "opponent_roster_id": opp.get(rid), "week_status": "Final"})
             n = len(scores)
             for rid, pts in scores.items():
                 points.setdefault(rid, []).append(pts)
@@ -319,6 +350,12 @@ def all_play(league: dict, nfl_state: dict) -> dict[int, dict]:
         else:
             for rid, o in opp.items():
                 opponents_left.setdefault(rid, []).append(o)
+            live = week == current_week
+            for m in matchups:
+                weekly_rows.append({"gameweek": week, "roster_id": m["roster_id"],
+                                    "points": round(m.get("points") or 0, 2) if live else None,
+                                    "opponent_roster_id": opp.get(m["roster_id"]),
+                                    "week_status": "In progress" if live else "Upcoming"})
 
     ppw = {rid: sum(v) / len(v) for rid, v in points.items() if v}
 
@@ -333,6 +370,7 @@ def all_play(league: dict, nfl_state: dict) -> dict[int, dict]:
         rec["sos_remaining_ppw"] = strength(opponents_left.get(rid, []))
         rec["sos_games_remaining"] = len(opponents_left.get(rid, []))
     out["_league_avg_ppw"] = sum(ppw.values()) / len(ppw) if ppw else None
+    out["_weekly"] = weekly_rows
     return out
 
 
@@ -359,80 +397,224 @@ def _pts(settings: dict, key: str) -> float:
     return (settings.get(key, 0) or 0) + (settings.get(f"{key}_decimal", 0) or 0) / 100
 
 
+# ---------------------------------------------------------------------------
+# CLINCHED PLAYOFFS (exact, using the real remaining fixtures)
+# ---------------------------------------------------------------------------
+# Based on the "play out every remaining result" approach: a team has clinched when there is NO
+# combination of remaining results (win / loss / draw for every fixture) that leaves it outside the
+# playoff places. Records are compared as 2*wins + ties. Teams level on record across the cut-off
+# line count as NOT safe, because tiebreakers (points for) can't be known in advance.
+#
+# Speed-up: a team's worst case is always to lose all of its own remaining games (a win can only
+# help it), so only the other fixtures are searched, with pruning. That keeps it fast even with
+# several weeks left.
+
+CLINCH_NODE_LIMIT = 1_500_000  # beyond this the search stops and the team counts as not clinched
+# Only check clinching when this many regular-season weeks (or fewer) are left in a league.
+# Earlier than that a clinch is practically impossible, and skipping saves calls to Sleeper.
+CLINCH_MAX_WEEKS_LEFT = 4
+NOT_CHECKED = "Not checked yet"
+
+
+def _team_can_miss(team: int, scores: dict[int, int], fixtures: list[tuple[int, int]], spots: int,
+                   limit: int) -> bool | None:
+    """True if some set of results leaves `team` out of the top `spots`; None if the search was cut short."""
+    cur = dict(scores)
+    others_games = []
+    for a, b in fixtures:
+        if team == a:
+            cur[b] += 2          # team loses
+        elif team == b:
+            cur[a] += 2
+        else:
+            others_games.append((a, b))
+    thr = cur[team]
+    others = [t for t in cur if t != team]
+    remaining = {t: 0 for t in cur}
+    for a, b in others_games:
+        remaining[a] += 1
+        remaining[b] += 1
+    nodes = 0
+
+    def search(i: int) -> bool | None:
+        nonlocal nodes
+        nodes += 1
+        if nodes > limit:
+            return None
+        if sum(1 for t in others if cur[t] >= thr) >= spots:
+            return True          # enough teams level with or above it: it can miss out
+        if i == len(others_games):
+            return False
+        if sum(1 for t in others if cur[t] + 2 * remaining[t] >= thr) < spots:
+            return False         # even best case for the chasers isn't enough
+        a, b = others_games[i]
+        remaining[a] -= 1
+        remaining[b] -= 1
+        found = False
+        for da, db in ((2, 0), (0, 2), (1, 1)):   # a wins, b wins, draw
+            cur[a] += da
+            cur[b] += db
+            r = search(i + 1)
+            cur[a] -= da
+            cur[b] -= db
+            if r is None or r:
+                found = r
+                break
+        remaining[a] += 1
+        remaining[b] += 1
+        return found
+
+    return search(0)
+
+
+def clinched_teams(scores: dict[int, int], fixtures: list[tuple[int, int]], spots: int,
+                   limit: int = CLINCH_NODE_LIMIT) -> dict[int, bool]:
+    """
+    scores:   {roster_id: 2*wins + ties} from current records
+    fixtures: remaining regular-season games as (roster_id, roster_id)
+    Returns {roster_id: True if clinched}.
+    """
+    games = {t: 0 for t in scores}
+    for a, b in fixtures:
+        games[a] += 1
+        games[b] += 1
+    out = {}
+    for team in scores:
+        # Quick safe check: fewer than `spots` teams can even reach its current record
+        threats = sum(1 for o in scores if o != team and scores[o] + 2 * games[o] >= scores[team])
+        if threats < spots:
+            out[team] = True
+            continue
+        # Quick rejection: already `spots` teams level with or ahead of it now
+        if sum(1 for o in scores if o != team and scores[o] >= scores[team]) >= spots:
+            out[team] = False
+            continue
+        can_miss = _team_can_miss(team, scores, fixtures, spots, limit)
+        out[team] = can_miss is False
+    return out
+
+
+def remaining_fixtures(league: dict, games_played: list[int], median: bool,
+                       weekly_rows: list[dict] | None = None) -> list[tuple[int, int]] | None:
+    """
+    Head-to-head fixtures not yet in teams' records (from Sleeper's schedule).
+    Uses records rather than the calendar, so a week still being played counts as remaining.
+    Reuses matchups already downloaded for the gameweek data; only fetches weeks it doesn't have.
+    """
+    start, last = regular_season_start_week(league), regular_season_weeks(league)
+    done_weeks = int(min(games_played) // (2 if median else 1)) if games_played else 0
+    known: dict[int, set] = {}
+    for r in weekly_rows or []:
+        if r.get("opponent_roster_id") is not None:
+            known.setdefault(r["gameweek"], set()).add(tuple(sorted((r["roster_id"], r["opponent_roster_id"]))))
+    fixtures = []
+    for week in range(start + done_weeks, last + 1):
+        if week in known:
+            pairs = known[week]
+        else:
+            matchups = get_matchups(league["league_id"], week)
+            if not matchups:
+                return None
+            pairs = {tuple(sorted((a, b))) for a, b in _pairings(matchups).items()}
+        fixtures += sorted(pairs)
+    return fixtures
+
+
 def playoff_qualification(df: pd.DataFrame, league: dict, nfl_state: dict,
                           bracket_ids: set[int], playoff_teams: int, median: bool,
-                          points_ranked: bool = False, competition: str = "Standard") -> pd.DataFrame:
+                          points_ranked: bool = False, competition: str = "Standard",
+                          fixtures: list[tuple[int, int]] | None = None,
+                          clinch_checked: bool = True) -> pd.DataFrame:
     """
-    Qualified-for-playoffs calculation.
+    Qualified-for-playoffs calculation (standalone).
 
-    1. Playoff bracket exists      -> Qualified if the team is in Sleeper's winners bracket.
-    2. Regular season finished but  -> Qualified if standings position <= playoff_teams.
-       no bracket yet
-    3. Regular season in progress  -> "Clinched" if fewer than `playoff_teams` other teams
-                                      can still reach this team's win total, even if this
-                                      team loses every remaining game (ties count as a threat,
-                                      so a clinch never depends on tiebreakers).
-                                      "Eliminated" if at least `playoff_teams` teams already
-                                      have more wins than this team can possibly reach.
+    qualified_for_playoffs = "Yes" when the team is in a playoff place right now (standings position
+                             <= playoff_teams). Once Sleeper has built the playoff bracket, the bracket
+                             decides instead. Mid-season this can still change week to week.
 
-    Two flags come out of this:
-      qualified_for_playoffs = "Yes" when the team is in a playoff place right now (once the bracket
-                               exists, when it is in the bracket). Can still change mid-season.
-      clinched_playoffs      = "Yes" only when it is mathematically impossible for the team NOT to make
-                               the playoffs: status Clinched, or Qualified once the season is decided.
+    playoff_status describes where the team stands:
+      Qualified / Missed playoffs - once the bracket exists or the regular season is over
+      In position / Chasing       - during the regular season
+      Not started                 - before any games
     """
     status = (league.get("status") or "").lower()
     # Games left come from each team's own record: total regular-season games minus games already
     # in its record. A week still being played isn't in anyone's record yet, so it counts as left.
     total_games = regular_season_game_weeks(league) * (2 if median else 1)
     games_left = [max(0, total_games - int(g)) for g in df["games_played"]]
-    season_over = bool(bracket_ids) or status == "complete" or (total_games > 0 and max(games_left) == 0)
-    clinch_applies = competition == "Standard" and not points_ranked
-
+    season_over = status in ("post_season", "complete") or (total_games > 0 and max(games_left) == 0)
+    # Sleeper returns a PROJECTED bracket (from current standings) during the regular season,
+    # so the bracket is only trusted once the regular season is actually over.
+    if not season_over:
+        bracket_ids = set()
     df["regular_season_games_left"] = (games_left if status in ("in_season", "complete", "post_season")
                                        else pd.NA)
-    ws = df["win_score"].tolist()
-    max_ws = [w + g for w, g in zip(ws, games_left)]
 
-    labels = []
-    for i, (rid, pos) in enumerate(zip(df["roster_id"], df["current_position"])):
-        if status in ("pre_draft", "drafting") or (sum(df["games_played"]) == 0 and not bracket_ids):
-            labels.append("Not started")
-        elif bracket_ids:
-            labels.append("Qualified" if rid in bracket_ids else "Missed playoffs")
-        elif season_over:
-            labels.append("Qualified" if pos <= playoff_teams else "Missed playoffs")
-        elif not clinch_applies:
-            # Clinched / eliminated only applies to Standard competitions; elsewhere show position only
-            labels.append("In position" if pos <= playoff_teams else "Chasing")
-        else:
-            threats = sum(1 for j, m in enumerate(max_ws) if j != i and m >= ws[i])
-            ahead_for_sure = sum(1 for j, w in enumerate(ws) if j != i and w > max_ws[i])
-            if threats < playoff_teams:
-                labels.append("Clinched")
-            elif ahead_for_sure >= playoff_teams:
-                labels.append("Eliminated")
-            elif pos <= playoff_teams:
-                labels.append("In position")
-            else:
-                labels.append("Chasing")
-    df["playoff_status"] = labels
-    not_started = df["playoff_status"].eq("Not started")
+    not_started = status in ("pre_draft", "drafting") or (sum(df["games_played"]) == 0 and not bracket_ids)
     if bracket_ids:
         qualified = df["roster_id"].isin(bracket_ids)
+    elif not_started:
+        qualified = pd.Series(False, index=df.index)
     else:
-        qualified = (df["current_position"] <= playoff_teams) & ~not_started
-    df["qualified_for_playoffs"] = qualified.map({True: "Yes", False: "No"})
-    if competition == "Standard":
-        df["clinched_playoffs"] = df["playoff_status"].isin(["Qualified", "Clinched"]).map({True: "Yes", False: "No"})
+        qualified = df["current_position"] <= playoff_teams
+    # Qualified (and clinched below) only apply to Standard competition leagues that have playoffs
+    playoffs = has_playoffs(league)
+    df["qualified_for_playoffs"] = (qualified.map({True: "Yes", False: "No"})
+                                    if competition == "Standard" and playoffs else "N/A")
+
+    # --- clinched (Standard competitions only) ------------------------------------
+    clinched = pd.Series(False, index=df.index)
+    applies = competition == "Standard" and not points_ranked and playoffs
+    basis = ""
+    if applies and not not_started:
+        if season_over:
+            clinched = qualified.copy()
+            basis = ("Playoff bracket" if bracket_ids else "League complete" if status == "complete"
+                     else "All regular-season games played")
+        elif clinch_checked:
+            scores = dict(zip(df["roster_id"], (2 * df["wins"] + df["ties"]).astype(int)))
+            if fixtures is not None:
+                per_team = {t: 0 for t in scores}
+                for x, y in fixtures:
+                    per_team[x] = per_team.get(x, 0) + 1
+                    per_team[y] = per_team.get(y, 0) + 1
+                if any(per_team.get(t, 0) < g for t, g in zip(df["roster_id"], games_left)):
+                    fixtures = None  # schedule doesn't cover every game left: use the safe bound instead
+            if fixtures is not None and not median:
+                # exact: every combination of the real remaining fixtures
+                res = clinched_teams(scores, fixtures, playoff_teams)
+                basis = "Remaining fixtures"
+            else:
+                basis = "Safe bound (median league)" if median else "Safe bound (no schedule)"
+                # median leagues (or schedule unavailable): safe bound using games left from records
+                left = dict(zip(df["roster_id"], games_left))
+                res = {t: sum(1 for o in scores if o != t and scores[o] + 2 * left[o] >= scores[t]) < playoff_teams
+                       for t in scores}
+            clinched = df["roster_id"].map(res).fillna(False).astype(bool) if clinch_checked else clinched
+    df["clinch_basis"] = basis
+    df["playoff_week_start"] = (league.get("settings", {}) or {}).get("playoff_week_start")
+    if not applies:
+        df["clinched_playoffs"] = "N/A"
+    elif not clinch_checked and not season_over and not not_started:
+        df["clinched_playoffs"] = NOT_CHECKED  # more than CLINCH_MAX_WEEKS_LEFT weeks left
     else:
-        df["clinched_playoffs"] = "N/A"  # metric only applies to Standard competitions
+        df["clinched_playoffs"] = clinched.map({True: "Yes", False: "No"})
+
+    if not playoffs:
+        df["playoff_status"] = "No playoffs"
+    elif not_started:
+        df["playoff_status"] = "Not started"
+    elif season_over:
+        df["playoff_status"] = qualified.map({True: "Qualified", False: "Missed playoffs"})
+    else:
+        df["playoff_status"] = [("Clinched" if c else "In position") if q else "Chasing"
+                                for q, c in zip(qualified, clinched)]
     return df
 
 
 def league_standings(league: dict, members: list, rosters: list,
                      allplay: dict[int, dict] | None = None, nfl_state: dict | None = None,
-                     bracket: list[dict] | None = None) -> pd.DataFrame:
+                     bracket: list[dict] | None = None, fixtures_loader=None) -> pd.DataFrame:
     settings = league.get("settings", {}) or {}
     scoring = league.get("scoring_settings", {}) or {}
     member_lookup = {m["user_id"]: m for m in members}
@@ -541,6 +723,7 @@ def league_standings(league: dict, members: list, rosters: list,
     if allplay:
         allplay = dict(allplay)
         league_avg_ppw = allplay.pop("_league_avg_ppw", None)
+        allplay.pop("_weekly", None)
         ap = pd.DataFrame.from_dict(allplay, orient="index")
         ap.index.name = "roster_id"
         df = df.merge(ap.reset_index(), on="roster_id", how="left")
@@ -575,10 +758,79 @@ def league_standings(league: dict, members: list, rosters: list,
     df["standing_tier"] = [standing_tier(p, n, playoff_teams) for p in df["current_position"]]
     df["scoring_tier"] = df["pf_vs_avg_pct"].apply(scoring_tier)
     df["luck"] = "Not applicable" if points_ranked else df.apply(luck_label, axis=1)
+    fixtures = None
+    status_now = (league.get("status") or "").lower()
+    # Weeks left in this league's regular season, from teams' records
+    games_per_week = 2 if median else 1
+    weeks_left = (regular_season_game_weeks(league) * games_per_week
+                  - int(df["games_played"].min())) / games_per_week
+    clinch_checked = weeks_left <= CLINCH_MAX_WEEKS_LEFT
+    if (clinch_checked and fixtures_loader and df["competition"].iloc[0] == "Standard" and not points_ranked
+            and not median and status_now == "in_season"):
+        try:
+            fixtures = fixtures_loader(league, df["games_played"].astype(int).tolist(), median)
+        except Exception:
+            fixtures = None
     df = playoff_qualification(df, league, nfl_state or {}, bracket_roster_ids(bracket),
-                               playoff_teams, median, points_ranked, df["competition"].iloc[0])
+                               playoff_teams, median, points_ranked, df["competition"].iloc[0], fixtures,
+                               clinch_checked)
 
     return df.drop(columns=["win_score"])
+
+
+# ---------------------------------------------------------------------------
+# GAMEWEEK (ROW-LEVEL) DATA
+# ---------------------------------------------------------------------------
+
+def build_gameweeks(weekly_rows: list[dict], standings: pd.DataFrame) -> pd.DataFrame:
+    """One row per team per gameweek, with result, opponent and how the score ranked that week."""
+    if not weekly_rows or standings.empty:
+        return pd.DataFrame()
+    wk = pd.DataFrame(weekly_rows)
+    teams = standings.set_index("roster_id")
+    wk["team_name"] = wk["roster_id"].map(teams["team_name"])
+    wk["owner_id"] = wk["roster_id"].map(teams["owner_id"])
+    wk["co_owner_ids"] = wk["roster_id"].map(teams["co_owner_ids"])
+    wk["opponent_team"] = wk["opponent_roster_id"].map(teams["team_name"])
+    for col in ["league_id", "league_name", "season", "competition", "league_format", "draft_style",
+                "league_size"]:
+        wk[col] = standings[col].iloc[0]
+
+    opp_pts = wk.set_index(["gameweek", "roster_id"])["points"]
+    wk["opponent_points"] = [opp_pts.get((w, o)) if pd.notna(o) else None
+                             for w, o in zip(wk["gameweek"], wk["opponent_roster_id"])]
+
+    scored = wk["week_status"].isin(["Final", "In progress"])
+    grp = wk[scored].groupby("gameweek")["points"]
+    wk["week_avg_points"] = wk["gameweek"].map(grp.mean()).where(scored).round(2)
+    wk["week_median_points"] = wk["gameweek"].map(grp.median()).where(scored).round(2)
+    wk["week_high_points"] = wk["gameweek"].map(grp.max()).where(scored)
+    wk["week_rank"] = wk[scored].groupby("gameweek")["points"].rank(ascending=False, method="min")
+    wk["week_rank"] = wk["week_rank"].astype("Int64")
+    wk["pts_vs_week_avg_pct"] = ((wk["points"] / wk["week_avg_points"] - 1) * 100).round(1)
+    teams_in_week = wk[scored].groupby("gameweek")["roster_id"].count()
+    wk["all_play_week_wins"] = (wk["gameweek"].map(teams_in_week) - wk["week_rank"]).where(scored)
+
+    final = wk["week_status"].eq("Final")
+    has_opp = wk["opponent_points"].notna()
+
+    def result(r):
+        if r.week_status != "Final" or pd.isna(r.opponent_points):
+            return None
+        return "W" if r.points > r.opponent_points else "L" if r.points < r.opponent_points else "T"
+    wk["result"] = wk.apply(result, axis=1)
+    wk["margin"] = (wk["points"] - wk["opponent_points"]).where(final & has_opp).round(2)
+    wk["top_score_of_week"] = (wk["week_rank"] == 1).map({True: "Yes", False: "No"}).where(final)
+    wk["beat_median"] = (wk["points"] > wk["week_median_points"]).map({True: "Yes", False: "No"}).where(final)
+    return wk.sort_values(["gameweek", "week_rank"]).reset_index(drop=True)
+
+
+GAMEWEEK_COLUMNS = [
+    "username", "season", "league_name", "league_id", "competition", "league_format", "team_name",
+    "gameweek", "week_status", "points", "opponent_team", "opponent_points", "result", "margin",
+    "week_rank", "league_size", "top_score_of_week", "beat_median", "all_play_week_wins",
+    "week_avg_points", "week_median_points", "week_high_points", "pts_vs_week_avg_pct",
+]
 
 
 # ---------------------------------------------------------------------------
@@ -589,7 +841,8 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
                   progress: Callable[[float, str], None] | None = None):
     """
     `seasons` is one season (e.g. 2026) or several (e.g. [2024, 2025, 2026]).
-    Returns (my_teams_df, standings_df, found_users, errors).
+    Returns (my_teams_df, standings_df, found_users, errors, my_gameweeks_df).
+    my_gameweeks_df is only filled when include_all_play (weekly data) is True.
     """
     seasons = sorted({int(seasons)} if isinstance(seasons, (int, str)) else {int(x) for x in seasons})
     season_text = ", ".join(map(str, seasons))
@@ -609,7 +862,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         except Exception as exc:  # network / HTTP issues
             errors.append(f"Could not look up '{name}': {exc}")
     if not users:
-        return pd.DataFrame(), pd.DataFrame(), users, errors
+        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame()
     progress(0.05, f"Found {len(users)} user(s)")
 
     # 2. leagues for every user and season (each season of a league has its own league_id)
@@ -625,31 +878,54 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
     leagues = {lid: lg for lid, lg in leagues.items() if not is_excluded(lg.get("name"))}
     if not leagues:
         errors.append(f"No {season_text} leagues found for these users")
-        return pd.DataFrame(), pd.DataFrame(), users, errors
+        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame()
     progress(0.10, f"Found {len(leagues)} league(s)")
 
     # 3. members, rosters (and optionally all-play) for each league
     def process(league: dict):
         members, rosters = get_league_members_and_rosters(league["league_id"])
         ap = all_play(league, nfl_state) if include_all_play else None
+        weekly_rows = ap.get("_weekly", []) if ap else []
         status = (league.get("status") or "").lower()
         bracket = get_winners_bracket(league["league_id"]) if status in ("in_season", "post_season", "complete") else []
-        return league_standings(league, members, rosters, ap, nfl_state, bracket)
+        def loader(lg, games_played, median):
+            return remaining_fixtures(lg, games_played, median, weekly_rows)
+        table = league_standings(league, members, rosters, ap, nfl_state, bracket, loader)
+        return table, build_gameweeks(weekly_rows, table)
 
-    frames = []
+    frames, week_frames, failed = [], [], []
     with ThreadPoolExecutor(MAX_WORKERS) as pool:
         futures = {pool.submit(process, lg): lg for lg in leagues.values()}
         for i, fut in enumerate(futures, 1):
             lg = futures[fut]
             try:
-                frames.append(fut.result())
-            except Exception as exc:
-                errors.append(f"Skipped league '{lg.get('name')}': {exc}")
-            progress(0.10 + 0.9 * i / len(futures), f"Processed {i}/{len(futures)} leagues")
+                table, weeks = fut.result()
+                frames.append(table)
+                week_frames.append(weeks)
+            except Exception:
+                failed.append(lg)
+            progress(0.10 + 0.85 * i / len(futures), f"Processed {i}/{len(futures)} leagues")
+
+    # Second chance for any league that still failed: one at a time, after a short pause
+    if failed:
+        time.sleep(2)
+        for j, lg in enumerate(failed, 1):
+            for attempt in range(2):          # up to two more tries per league
+                try:
+                    table, weeks = process(lg)
+                    frames.append(table)
+                    week_frames.append(weeks)
+                    break
+                except Exception as exc:
+                    if attempt == 1:
+                        errors.append(f"Skipped league '{lg.get('name')}' after retrying: {type(exc).__name__}")
+                    else:
+                        time.sleep(3)
+            progress(0.95 + 0.05 * j / len(failed), f"Retried {j}/{len(failed)} leagues")
 
     standings = pd.concat([f for f in frames if not f.empty], ignore_index=True) if frames else pd.DataFrame()
     if standings.empty:
-        return pd.DataFrame(), standings, users, errors
+        return pd.DataFrame(), standings, users, errors, pd.DataFrame()
 
     # 4. tag the searched users' teams (owner or co-owner)
     tagged = []
@@ -665,14 +941,28 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
 
     standings["is_searched_user"] = standings["owner_id"].isin(users) | standings["co_owner_ids"].apply(
         lambda c: any(u in users for u in c))
-    return my_teams, standings, users, errors
+
+    # 5. gameweek rows for the searched users' teams
+    gameweeks = pd.concat([w for w in week_frames if not w.empty], ignore_index=True) if any(
+        not w.empty for w in week_frames) else pd.DataFrame()
+    my_weeks = pd.DataFrame()
+    if not gameweeks.empty:
+        parts = []
+        for uid, user in users.items():
+            mask = (gameweeks["owner_id"] == uid) | gameweeks["co_owner_ids"].apply(
+                lambda c: isinstance(c, list) and uid in c)
+            part = gameweeks[mask].copy()
+            part.insert(0, "username", user.get("username"))
+            parts.append(part)
+        my_weeks = pd.concat(parts, ignore_index=True)
+    return my_teams, standings, users, errors, my_weeks
 
 
 EXPORT_COLUMNS = [
     "username", "display_name", "user_id", "league_name", "league_id", "season", "league_status", "competition",
     "league_format", "draft_style", "best_ball", "scoring_format", "qb_format", "league_size",
     "league_size_band", "playoff_teams", "median_game", "roster_id", "team_name", "co_owned",
-    "ranking_basis", "current_position", "standing_tier", "automatic_bye", "summer_slam_advancing", "qualified_for_playoffs", "clinched_playoffs", "playoff_status",
+    "ranking_basis", "current_position", "standing_tier", "automatic_bye", "summer_slam_advancing", "qualified_for_playoffs", "clinched_playoffs", "clinch_basis", "playoff_status",
     "regular_season_games_left", "in_playoff_position", "games_back_of_playoffs", "points_back_of_playoffs",
     "finish_percentile", "record", "wins", "losses", "ties", "win_pct", "points_for",
     "points_against", "point_diff", "points_per_week", "pf_rank", "pa_rank", "pf_vs_avg_pct",

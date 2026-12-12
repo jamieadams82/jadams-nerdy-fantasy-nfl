@@ -32,6 +32,7 @@ folders starting with a dot, so check it came across. Chart colours are at the t
 | `app.py` | The user interface: search, filters, metrics, tabs, charts, downloads |
 | `sleeper_data.py` | Sleeper API calls, standings, all calculated / case-logic columns. Usable without Streamlit |
 | `requirements.txt` | Python packages |
+| `check_clinched.py` | Prints the clinched teams for a username, to compare with Sleeper: `python check_clinched.py jamieadams` |
 | `.streamlit/config.toml` | Cyberpunk colour theme and fonts |
 
 ## Seasons
@@ -41,6 +42,18 @@ folders starting with a dot, so check it came across. Chart colours are at the t
   "Season" as a grouping option on the Win % chart, and a **Seasons** tab with trend charts (leagues played, win %,
   playoff qualification rate, average finish percentile) plus a per-season table. More seasons take longer to load.
 
+## Gameweek data
+
+With **Load gameweek data** ticked (on by default), the app also builds row-level gameweek data: one row per team per
+regular-season week. It appears in the **Gameweeks** tab, the **Gameweek** sidebar filter and its own CSV export.
+
+Columns: `gameweek`, `week_status` (Final / In progress / Upcoming), `points`, `opponent_team`, `opponent_points`,
+`result` (W / L / T), `margin`, `week_rank` (where the score ranked in the league that week), `top_score_of_week`,
+`beat_median`, `all_play_week_wins` (teams the score would have beaten), `week_avg_points`, `week_median_points`,
+`week_high_points`, `pts_vs_week_avg_pct`, plus league, team, season and competition.
+
+The Gameweek filter applies to the gameweek data. Season tables and headline tiles always cover the full season.
+
 ## Calculated columns
 
 **Case-logic labels**
@@ -49,7 +62,7 @@ folders starting with a dot, so check it came across. Chart colours are at the t
   - Summer Slam: name starts with "Pod" and contains "Summer" or "Slam" (e.g. "Pod 4 Summer Slam", "Pod 2 Slam"; not "Summer Pod 2")
   - Pre Draft: "Pod", a number, then "Pre Draft Contest", single spaces between words (e.g. "Pod 12 Pre Draft Contest")
   - Standard: everything else
-- `league_format`: Redraft / Keeper / Dynasty (from `settings.type`)
+- `league_format`: Redraft / Keeper / Dynasty / Chopped (from `settings.type` 0 / 1 / 2 / 3; anything else is Unknown)
 - `draft_style`: Best ball / Managed
 - `scoring_format`: Standard / Half PPR / PPR (+ TEP when tight ends get a reception bonus)
 - `qb_format`: 1QB / Superflex / 2QB
@@ -62,16 +75,16 @@ folders starting with a dot, so check it came across. Chart colours are at the t
 - `record`, `win_pct` (ties count half), `points_per_week`, `point_diff`
 - `pf_rank`, `pa_rank`, `pf_vs_avg_pct`, `pa_vs_avg_pct`: compared with the rest of the league
 - `finish_percentile`: 100 = top, 0 = bottom, so you can compare a 10-team and a 14-team league fairly
-- `qualified_for_playoffs` (Yes / No): in a playoff place **right now** (once Sleeper's bracket exists, in the bracket). Mid-season this can still change.
-- `clinched_playoffs` (Yes / No / N/A): **Standard competitions only** (N/A for Weekly, Summer Slam and Pre Draft). Yes when it is **mathematically impossible not to make the playoffs**: during the regular season, fewer than the number of playoff places' worth of other teams can still reach this team's win total, even if it loses every remaining game (possible ties count against it). Remaining games come from each team's own record (regular-season games minus games played, allowing for leagues that start after week 1), and a week still being played counts as not played. Once the bracket exists or the season ends: Yes for teams that made it. The **Clinched playoffs** KPI counts Standard leagues only.
-- `playoff_status`: Qualified, Clinched, In position, Chasing, Eliminated, Missed playoffs, Not started
-- The **Qualified for playoffs** and **Clinched playoffs** KPIs count distinct leagues with a Yes (a league counts once even if two searched users both have a Yes)
+- `qualified_for_playoffs` (Yes / No / N/A): **Standard competitions only**. In a playoff place **right now** (once Sleeper's bracket exists, in the bracket). Mid-season this can still change.
+- `clinched_playoffs` (Yes / No / Not checked yet / N/A): **Standard competitions only** (N/A otherwise). Yes when the team can't miss the playoffs whatever happens in the **real remaining fixtures** from Sleeper's schedule: every win / loss / draw combination is checked, and teams level on record across the cut-off count as not safe (tiebreakers can't be known in advance). Remaining games come from teams' records, so a week still being played counts as remaining. Median-game leagues use a simpler safe check. Once the bracket exists or the season ends, Yes for teams that made it. Based on the "simulate every remaining result" approach, with a faster search that gives identical answers (cross-checked on 400 random leagues). **Only checked once a league has 4 or fewer regular-season weeks left** ("Not checked yet" before that; change `CLINCH_MAX_WEEKS_LEFT` in `sleeper_data.py`). It reuses the fixtures already downloaded for the gameweek data, so it adds no extra calls to Sleeper when "Load gameweek data" is ticked.
+- `playoff_status`: Qualified / Missed playoffs once the bracket exists or the regular season is over; Clinched / In position / Chasing during the regular season; Not started before any games
+- KPIs (Standard competitions only): **Qualified for playoffs** counts distinct leagues with a Yes; **Teams clinched playoffs** counts teams (one per user per league) with a Yes
 - `summer_slam_advancing` (Yes / No, blank for other competitions): Summer Slam league and current position 1 or 2. The **Summer Slam advancing** KPI counts distinct Summer Slam leagues with a Yes
 - `automatic_bye` (Yes / No): Yes when current position is 1 or 2. The **Automatic byes** KPI counts distinct leagues with a Yes
 - `regular_season_games_left`, `in_playoff_position`, `games_back_of_playoffs`
 - `lineup_efficiency_pct`: points scored ÷ max possible points (blank for best ball)
 - Optional all-play: `all_play_record`, `all_play_win_pct`, `expected_wins`, `wins_vs_expected`
-- Optional strength of schedule (same **Calculate weekly metrics** option): how strong each team's opponents are, using each opponent's season average points per week (points, not record, so luck doesn't distort it), shown as % vs league average (positive = tougher)
+- Optional strength of schedule (same **Load gameweek data** option): how strong each team's opponents are, using each opponent's season average points per week (points, not record, so luck doesn't distort it), shown as % vs league average (positive = tougher)
   - `sos_played_pct`, `sos_played_rank` (1 = toughest), `sos_played_tier`: opponents already played
   - `sos_remaining_pct`, `sos_remaining_rank`, `sos_remaining_tier`, `sos_games_remaining`: opponents still to play in the regular season (Sleeper publishes future fixtures)
   - Tiers: Very tough (≥ +5%), Tough (≥ +2%), Average, Easy (≤ -2%), Very easy (≤ -5%)
