@@ -14,6 +14,11 @@ import importlib
 import sleeper_data as sd
 
 EXPECTED_DATA_VERSION = "2026-12-12.2"
+
+# ---------------------------------------------------------------------------
+# Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
+# ---------------------------------------------------------------------------
+PAYPAL_URL = "https://paypal.me/jamieadams82"
 if getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSION:
     sd = importlib.reload(sd)  # the server may still hold an old copy in memory: load the file again
 
@@ -110,7 +115,40 @@ h2, h3 { color: #00e5ff; }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
 </style>
 """, unsafe_allow_html=True)
-st.title("J-Adams Nerdy Fantasy NFL App")
+title_col, donate_col = st.columns([3, 1], vertical_alignment="center")
+title_col.title("J-Adams Nerdy Fantasy NFL App")
+
+
+def donate_button():
+    import base64, html, pathlib
+    img_path = pathlib.Path(__file__).parent / "assets" / "fund_my_addiction.jpg"
+    try:
+        img = "data:image/jpeg;base64," + base64.b64encode(img_path.read_bytes()).decode()
+    except Exception:
+        img = ""
+    thumb = f'<img src="{img}" alt="" class="donate-thumb">' if img else ""
+    if PAYPAL_URL.startswith("https://"):
+        inner = (f'<a class="donate" href="{html.escape(PAYPAL_URL, quote=True)}" target="_blank" '
+                 f'rel="noopener noreferrer">{thumb}<span class="donate-btn">Fund my addiction</span></a>')
+    else:
+        inner = (f'<span class="donate off" title="PayPal link not set yet">{thumb}'
+                 f'<span class="donate-btn">Fund my addiction</span></span>')
+    return """
+<style>
+.donate { display:inline-flex; align-items:center; gap:12px; text-decoration:none !important; }
+.donate-thumb { width:72px; height:55px; object-fit:cover; border-radius:6px;
+                border:2px solid #ff2a6d; box-shadow:0 0 10px rgba(255,42,109,.45); }
+.donate-btn { padding:10px 16px; border-radius:6px; background:#ff2a6d; color:#0d0221 !important;
+              font-weight:700; white-space:nowrap; box-shadow:0 0 12px rgba(255,42,109,.5);
+              transition:box-shadow .15s, transform .15s; }
+a.donate:hover .donate-btn, a.donate:focus-visible .donate-btn { box-shadow:0 0 18px rgba(0,229,255,.8);
+              transform:translateY(-1px); }
+a.donate:focus-visible { outline:2px solid #00e5ff; outline-offset:4px; border-radius:8px; }
+.donate.off { opacity:.55; cursor:not-allowed; }
+</style>""" + f'<div style="text-align:right">{inner}</div>'
+
+
+donate_col.markdown(donate_button(), unsafe_allow_html=True)
 
 if not query or not query[0]:
     st.info("Enter one or more Sleeper usernames in the sidebar, then press **Load leagues**.")
