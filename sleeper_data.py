@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-12.2"
+DATA_VERSION = "2026-12-13.1"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -114,9 +114,9 @@ def get_matchups(league_id: str, week: int) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 # Competitions whose standings are decided by total points for rather than win-loss record
-POINTS_RANKED_COMPETITIONS = {"Summer Slam"}
+POINTS_RANKED_COMPETITIONS = {"Summer Slam", "Points For"}
 
-COMPETITION_ORDER = ["Standard", "Weekly", "Summer Slam", "Pre Draft"]
+COMPETITION_ORDER = ["Standard", "Points For", "Weekly", "Summer Slam", "Pre Draft"]
 
 _WEEKLY = re.compile(r"\bweek\s?\d+|\bslate|thanksgiving|thanksgving", re.IGNORECASE)
 _STARTS_WITH_POD = re.compile(r"^\s*pod(?![a-z])", re.IGNORECASE)  # "Pod 4…", "Pod4…" – not "Podcast…"
@@ -129,15 +129,17 @@ def _is_summer_slam(name: str) -> bool:
 _PRE_DRAFT = re.compile(r"\bpod \d+ pre draft contest\b", re.IGNORECASE)  # "Pod <number> Pre Draft Contest", single spaces
 
 
-def competition(league_name: str | None) -> str:
+def competition(league_name: str | None, settings: dict | None = None) -> str:
     """
     CASE
       WHEN name has 'week' + number ('Week 5' or 'Week5'), 'slate' or 'thanksgiving' THEN 'Weekly'
       WHEN name starts with 'Pod' AND (name contains 'summer' OR 'slam')            THEN 'Summer Slam'
       WHEN name contains 'Pod <number> Pre Draft Contest'                            THEN 'Pre Draft'
+      WHEN league has no playoffs (playoff_week_start = 0) AND is not Chopped        THEN 'Points For'
       ELSE 'Standard'
     END
-    Rules are checked in that order, so the first match wins.
+    Rules are checked in that order, so the first match wins. 'Points For' leagues are won by
+    whoever has the most points at the end of the season, so they are ranked on points for.
     """
     name = league_name or ""
     if _WEEKLY.search(name):
@@ -146,6 +148,9 @@ def competition(league_name: str | None) -> str:
         return "Summer Slam"
     if _PRE_DRAFT.search(name):
         return "Pre Draft"
+    settings = settings or {}
+    if settings.get("playoff_week_start") == 0 and settings.get("type") != 3:
+        return "Points For"
     return "Standard"
 
 
@@ -655,7 +660,7 @@ def league_standings(league: dict, members: list, rosters: list,
     df["league_name"] = league.get("name")
     df["season"] = int(league.get("season") or 0)
     df["league_status"] = (league.get("status") or "").replace("_", " ").title()
-    df["competition"] = competition(league.get("name"))
+    df["competition"] = competition(league.get("name"), settings)
     df["league_format"] = league_format(settings)
     df["draft_style"] = draft_style(settings)
     df["best_ball"] = best_ball
