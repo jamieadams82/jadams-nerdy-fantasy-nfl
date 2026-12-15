@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-13.1"
+EXPECTED_DATA_VERSION = "2026-12-15.1"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -30,8 +30,8 @@ st.set_page_config(page_title="J-Adams Nerdy Fantasy NFL App", page_icon="🏈",
 SERIES = ["#00aacc", "#ff2a6d", "#a89a00", "#a970ff", "#22a83c"]  # cyan, pink, yellow, violet, green
 BG, INK, MUTED, GRID = "#0d0221", "#e8e6ff", "#b3acd6", "rgba(0,229,255,0.12)"
 PLAYOFF_ORDER = ["Qualified", "Clinched", "In position", "Chasing", "Missed playoffs", "Not started", "No playoffs"]
-TIER_ORDER = ["1st place", "Playoff spot", "In the hunt", "Mid-table", "Bottom quarter"]
-TIER_COLOURS = ["#5ce1f5", "#00c4e0", "#00a3bd", "#00829a", "#006478"]  # one hue: brightest = best
+TIER_ORDER = ["1st place", "Playoff spot", "In the hunt", "Mid-table", "Bottom quarter", "Not started"]
+TIER_COLOURS = ["#5ce1f5", "#00c4e0", "#00a3bd", "#00829a", "#006478", "#3a2a66"]  # one hue: brightest = best
 POS, NEG, NEUTRAL = "#00aacc", "#ff2a6d", "#6f6690"
 # League formats keep a fixed colour each (same validated palette, fixed order)
 FORMAT_ORDER = ["Redraft", "Keeper", "Dynasty", "Chopped", "Unknown"]
@@ -453,7 +453,7 @@ user_colours = {u: SERIES[i % len(SERIES)] for i, u in enumerate(sorted(my_teams
 w, l, t = int(df["wins"].sum()), int(df["losses"].sum()), int(df["ties"].sum())
 games = w + l + t
 n_leagues = df["league_id"].nunique()
-n_first = df.loc[df["current_position"] == 1, "league_id"].nunique()
+n_first = df.loc[(df["current_position"] == 1) & df["season_started"], "league_id"].nunique()
 n_bye = df.loc[df["automatic_bye"] == "Yes", "league_id"].nunique()
 std_rows = df[df["competition"] == "Standard"]
 n_std = std_rows["league_id"].nunique()                   # Standard leagues
@@ -885,7 +885,7 @@ with tab_league:
 with tab_users:
     cmp = (df.groupby("username")
              .agg(leagues=("league_id", "nunique"), wins=("wins", "sum"), losses=("losses", "sum"),
-                  ties=("ties", "sum"), first_place=("current_position", lambda s: int((s == 1).sum())),
+                  ties=("ties", "sum"), first_place=("standing_tier", lambda s: int((s == "1st place").sum())),
                   playoff_spot_pct=("in_playoff_position", "mean"),
                   avg_finish_pct=("finish_percentile", "mean"), avg_pf_vs_avg=("pf_vs_avg_pct", "mean"),
                   avg_efficiency=("lineup_efficiency_pct", lambda s: pd.to_numeric(s, errors="coerce").mean()))
@@ -927,7 +927,7 @@ if multi_season:
         by = ["season", "username"] if multi_user else ["season"]
         trend = (df.groupby(by)
                    .agg(leagues=("league_id", "nunique"), wins=("wins", "sum"), losses=("losses", "sum"),
-                        ties=("ties", "sum"), first_place=("current_position", lambda s: int((s == 1).sum())),
+                        ties=("ties", "sum"), first_place=("standing_tier", lambda s: int((s == "1st place").sum())),
                         finish=("finish_percentile", "mean"),
                         qualified=("qualified_for_playoffs", lambda s: (s == "Yes").sum()),
                         teams=("qualified_for_playoffs", lambda s: (s != "N/A").sum()))
