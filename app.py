@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-15.1"
+EXPECTED_DATA_VERSION = "2026-12-15.2"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -515,7 +515,7 @@ tab_leagues, tab_charts, tab_league, tab_users, tab_export = (
 with tab_leagues:
     cols = (["username"] if multi_user else []) + (["season"] if multi_season else []) + [
         "league_name", "team_name", "current_position", "league_size", "qualified_for_playoffs", "clinched_playoffs", "playoff_status", "automatic_bye", "standing_tier", "record",
-        "win_pct", "points_for", "points_against", "pf_vs_avg_pct", "pf_rank", "games_back_of_playoffs", "points_back_of_playoffs",
+        "win_pct", "points_for", "max_points_for", "points_against", "pf_vs_avg_pct", "pf_rank", "games_back_of_playoffs", "points_back_of_playoffs",
         "lineup_efficiency_pct", "expected_wins", "wins_vs_expected", "luck",
         "sos_played_pct", "sos_played_rank", "sos_remaining_pct", "sos_remaining_tier", "scoring_tier",
         "competition", "league_format", "draft_style", "scoring_format", "qb_format", "league_status"]
@@ -533,6 +533,9 @@ with tab_leagues:
             "automatic_bye": "Auto bye", "standing_tier": "Standing", "record": "Record",
             "win_pct": st.column_config.ProgressColumn("Win %", format="%.3f", min_value=0, max_value=1),
             "points_for": st.column_config.NumberColumn("PF", format="%.2f"),
+            "max_points_for": st.column_config.NumberColumn(
+                "Max PF", format="%.2f",
+                help="Most points possible with the best lineup each week (blank if Sleeper doesn't provide it)"),
             "points_against": st.column_config.NumberColumn("PA", format="%.2f"),
             "pf_vs_avg_pct": st.column_config.NumberColumn("PF vs avg", format="%+.1f%%"),
             "pf_rank": st.column_config.NumberColumn("PF rank", format="%d"),
@@ -836,7 +839,7 @@ with tab_league:
                f"{info.league_size} teams · top {info.playoff_teams} make the playoffs · {info.league_status}")
 
     lt_cols = ["current_position", "team_name", "owner_display_name", "qualified_for_playoffs", "clinched_playoffs", "playoff_status", "record", "win_pct", "points_for",
-               "points_against", "point_diff", "pf_rank", "lineup_efficiency_pct", "expected_wins",
+               "max_points_for", "points_against", "point_diff", "pf_rank", "lineup_efficiency_pct", "expected_wins",
                "all_play_record", "luck", "sos_played_pct", "sos_played_rank", "sos_remaining_pct",
                "sos_remaining_tier", "is_searched_user"]
     if not query[2]:
@@ -850,6 +853,9 @@ with tab_league:
             "qualified_for_playoffs": "Qualified", "clinched_playoffs": "Clinched", "playoff_status": "Playoff status",
             "win_pct": st.column_config.ProgressColumn("Win %", format="%.3f", min_value=0, max_value=1),
             "points_for": st.column_config.NumberColumn("PF", format="%.2f"),
+            "max_points_for": st.column_config.NumberColumn(
+                "Max PF", format="%.2f",
+                help="Most points possible with the best lineup each week (blank if Sleeper doesn't provide it)"),
             "points_against": st.column_config.NumberColumn("PA", format="%.2f"),
             "point_diff": st.column_config.NumberColumn("Diff", format="%+.2f"),
             "pf_rank": st.column_config.NumberColumn("PF rank", format="%d"),
