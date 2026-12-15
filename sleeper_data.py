@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-13.1"
+DATA_VERSION = "2026-12-15.1"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -118,7 +118,7 @@ POINTS_RANKED_COMPETITIONS = {"Summer Slam", "Points For"}
 
 COMPETITION_ORDER = ["Standard", "Points For", "Weekly", "Summer Slam", "Pre Draft"]
 
-_WEEKLY = re.compile(r"\bweek\s?\d+|\bslate|thanksgiving|thanksgving", re.IGNORECASE)
+_WEEKLY = re.compile(r"\bweek[\s#:_-]*\d+|\bslate|thanksgiving|thanksgving", re.IGNORECASE)  # "Week 15", "Week15", "Week  16", "Week-17"
 _STARTS_WITH_POD = re.compile(r"^\s*pod(?![a-z])", re.IGNORECASE)  # "Pod 4…", "Pod4…" – not "Podcast…"
 
 
@@ -728,10 +728,14 @@ def league_standings(league: dict, members: list, rosters: list,
     # --- all-play -------------------------------------------------------------
     sos_cols = ["sos_played_pct", "sos_played_rank", "sos_played_tier", "sos_remaining_pct",
                 "sos_remaining_rank", "sos_remaining_tier", "sos_games_remaining"]
+    league_avg_ppw = None
     if allplay:
         allplay = dict(allplay)
         league_avg_ppw = allplay.pop("_league_avg_ppw", None)
         allplay.pop("_weekly", None)
+        # A league that is still drafting (or has no games yet) has no weekly results at all
+        allplay = {k: v for k, v in allplay.items() if isinstance(v, dict)} or None
+    if allplay:
         ap = pd.DataFrame.from_dict(allplay, orient="index")
         ap.index.name = "roster_id"
         df = df.merge(ap.reset_index(), on="roster_id", how="left")
@@ -783,6 +787,15 @@ def league_standings(league: dict, members: list, rosters: list,
                                playoff_teams, median, points_ranked, df["competition"].iloc[0], fixtures,
                                clinch_checked)
 
+    # A league with no games played yet (e.g. still drafting): positions are just list order,
+    # so don't count anyone as 1st, on a bye or advancing
+    df["season_started"] = int(df["games_played"].sum()) > 0
+    if not df["season_started"].iloc[0]:
+        df["standing_tier"] = "Not started"
+        df["automatic_bye"] = "No"
+        df["luck"] = "Not applicable"
+        if df["competition"].iloc[0] == "Summer Slam":
+            df["summer_slam_advancing"] = "No"
     return df.drop(columns=["win_score"])
 
 
