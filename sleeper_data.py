@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-15.2"
+DATA_VERSION = "2026-12-15.3"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -101,6 +101,14 @@ def get_winners_bracket(league_id: str) -> list[dict]:
     """Sleeper only builds the winners bracket once the regular season is over."""
     try:
         return sleeper_api(f"league/{league_id}/winners_bracket") or []
+    except Exception:
+        return []
+
+
+def get_losers_bracket(league_id: str) -> list[dict]:
+    """Consolation bracket (teams that missed the playoffs)."""
+    try:
+        return sleeper_api(f"league/{league_id}/losers_bracket") or []
     except Exception:
         return []
 
@@ -857,6 +865,122 @@ GAMEWEEK_COLUMNS = [
 
 
 # ---------------------------------------------------------------------------
+# PLAYOFFS (winners and consolation brackets)
+# ---------------------------------------------------------------------------
+
+def _ordinal(n: int) -> str:
+    return f"{n}{'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th')}"
+
+
+def bracket_rows(bracket: list[dict], bracket_name: str, week_points: dict[int, float]) -> list[dict]:
+    """
+    One row per team in a Sleeper bracket, describing where it stands right now.
+    Sleeper bracket matches: r = round, m = match id, t1/t2 = roster ids (None until decided),
+    w/l = winner/loser once played, p = placement match (1 = final, 3 = 3rd place, 5 = 5th place…).
+    """
+    if not bracket:
+        return []
+    teams = {m[k] for m in bracket for k in ("t1", "t2") if isinstance(m.get(k), int)}
+    main = [m for m in bracket if m.get("p") in (None, 1)]
+    last_round = max(m["r"] for m in main) if main else max(m["r"] for m in bracket)
+    undecided = [m for m in bracket if m.get("w") is None]
+    current_round = min(m["r"] for m in undecided) if undecided else None
+    consolation = bracket_name == "Consolation"
+
+    def round_name(r: int) -> str:
+        gap = last_round - r
+        return {0: "Final", 1: "Semi-final", 2: "Quarter-final"}.get(gap, f"Round {r}")
+
+    rows = []
+    for t in teams:
+        ms = sorted([m for m in bracket if t in (m.get("t1"), m.get("t2"))], key=lambda m: m["r"])
+        final = [m for m in ms if m.get("p") == 1]
+        placement = [m for m in ms if m.get("p") not in (None, 1)]
+        lost_main = [m for m in ms if m.get("l") == t and m.get("p") in (None, 1)]
+        live = [m for m in ms if m.get("w") is None]
+        status, stage, match = "Through", "", None
+        if final and final[0].get("w") == t:
+            status, stage = ("Consolation winner" if consolation else "Champion"), "Final"
+        elif final and final[0].get("l") == t:
+            status, stage = ("Consolation runner-up" if consolation else "Runner-up"), "Final"
+        elif placement:
+            pm = placement[-1]
+            stage = f"{_ordinal(pm['p'])} place game"
+            if pm.get("w") == t:
+                status = f"Finished {_ordinal(pm['p'])}"
+            elif pm.get("l") == t:
+                status = f"Finished {_ordinal(pm['p'] + 1)}"
+            else:
+                status, match = f"Playing {stage}", pm
+        elif lost_main:
+            status, stage = "Eliminated", round_name(lost_main[-1]["r"])
+        elif live:
+            nxt = live[0]
+            if current_round is not None and nxt["r"] > current_round:
+                status, stage = "Bye", round_name(current_round)
+            else:
+                status, stage, match = "Playing", round_name(nxt["r"]), nxt
+            if nxt["r"] == last_round and nxt.get("p") == 1 and status == "Playing":
+                stage = "Final"
+        opp = None
+        if match is not None:
+            opp = match.get("t2") if match.get("t1") == t else match.get("t1")
+            opp = opp if isinstance(opp, int) else None
+        alive = status in ("Playing", "Bye", "Through", "Champion", "Consolation winner") and not (
+            status == "Playing" and match is not None and match.get("p") not in (None, 1))
+        rows.append({
+            "roster_id": t, "bracket": bracket_name, "playoff_round": stage, "playoff_stage_status": status,
+            "still_alive": "Yes" if (alive and not consolation and status != "Champion") else "No",
+            "playing_this_week": "Yes" if match is not None and match.get("w") is None else "No",
+            "opponent_roster_id": opp,
+            "points_this_week": week_points.get(t) if match is not None else None,
+            "opponent_points_this_week": week_points.get(opp) if opp is not None else None,
+            "rounds_in_bracket": last_round,
+        })
+    return rows
+
+
+def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict) -> pd.DataFrame:
+    """Playoff rows for a Standard league whose regular season is over and bracket is set."""
+    if table.empty or table["competition"].iloc[0] != "Standard" or not has_playoffs(league):
+        return pd.DataFrame()
+    if not table["playoff_status"].isin(["Qualified", "Missed playoffs"]).any():
+        return pd.DataFrame()            # regular season not finished: bracket is only a projection
+    lid = league["league_id"]
+    winners, losers = get_winners_bracket(lid), get_losers_bracket(lid)
+    week_points: dict[int, float] = {}
+    same_season = str(nfl_state.get("season")) == str(league.get("season"))
+    if same_season and nfl_state.get("week"):
+        for m in get_matchups(lid, int(nfl_state["week"])):
+            week_points[m["roster_id"]] = round(m.get("points") or 0, 2)
+    rows = bracket_rows(winners, "Winners", week_points) + bracket_rows(losers, "Consolation", week_points)
+    if not rows:
+        return pd.DataFrame()
+    po = pd.DataFrame(rows)
+    teams = table.set_index("roster_id")
+    po["team_name"] = po["roster_id"].map(teams["team_name"])
+    po["owner_id"] = po["roster_id"].map(teams["owner_id"])
+    po["co_owner_ids"] = po["roster_id"].map(teams["co_owner_ids"])
+    po["seed"] = po["roster_id"].map(teams["current_position"])          # regular-season finish
+    po["record"] = po["roster_id"].map(teams["record"])
+    po["opponent_team"] = po["opponent_roster_id"].map(teams["team_name"])
+    po["opponent_seed"] = po["opponent_roster_id"].map(teams["current_position"])
+    po["playoff_week"] = int(nfl_state.get("week") or 0) if same_season else None
+    for col in ["league_id", "league_name", "season", "competition", "league_format", "league_size",
+                "playoff_teams"]:
+        po[col] = table[col].iloc[0]
+    return po
+
+
+PLAYOFF_COLUMNS = [
+    "username", "season", "league_name", "league_id", "bracket", "team_name", "seed", "record",
+    "playoff_round", "playoff_stage_status", "still_alive", "playing_this_week", "playoff_week",
+    "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week",
+    "league_size", "playoff_teams", "league_format",
+]
+
+
+# ---------------------------------------------------------------------------
 # FULL PIPELINE
 # ---------------------------------------------------------------------------
 
@@ -864,7 +988,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
                   progress: Callable[[float, str], None] | None = None):
     """
     `seasons` is one season (e.g. 2026) or several (e.g. [2024, 2025, 2026]).
-    Returns (my_teams_df, standings_df, found_users, errors, my_gameweeks_df).
+    Returns (my_teams_df, standings_df, found_users, errors, my_gameweeks_df, my_playoffs_df).
     my_gameweeks_df is only filled when include_all_play (weekly data) is True.
     """
     seasons = sorted({int(seasons)} if isinstance(seasons, (int, str)) else {int(x) for x in seasons})
@@ -885,7 +1009,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         except Exception as exc:  # network / HTTP issues
             errors.append(f"Could not look up '{name}': {exc}")
     if not users:
-        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame(), pd.DataFrame()
     progress(0.05, f"Found {len(users)} user(s)")
 
     # 2. leagues for every user and season (each season of a league has its own league_id)
@@ -901,7 +1025,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
     leagues = {lid: lg for lid, lg in leagues.items() if not is_excluded(lg.get("name"))}
     if not leagues:
         errors.append(f"No {season_text} leagues found for these users")
-        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame(), users, errors, pd.DataFrame(), pd.DataFrame()
     progress(0.10, f"Found {len(leagues)} league(s)")
 
     # 3. members, rosters (and optionally all-play) for each league
@@ -914,17 +1038,18 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         def loader(lg, games_played, median):
             return remaining_fixtures(lg, games_played, median, weekly_rows)
         table = league_standings(league, members, rosters, ap, nfl_state, bracket, loader)
-        return table, build_gameweeks(weekly_rows, table)
+        return table, build_gameweeks(weekly_rows, table), build_playoffs(league, table, nfl_state)
 
-    frames, week_frames, failed = [], [], []
+    frames, week_frames, playoff_frames, failed = [], [], [], []
     with ThreadPoolExecutor(MAX_WORKERS) as pool:
         futures = {pool.submit(process, lg): lg for lg in leagues.values()}
         for i, fut in enumerate(futures, 1):
             lg = futures[fut]
             try:
-                table, weeks = fut.result()
+                table, weeks, playoffs = fut.result()
                 frames.append(table)
                 week_frames.append(weeks)
+                playoff_frames.append(playoffs)
             except Exception:
                 failed.append(lg)
             progress(0.10 + 0.85 * i / len(futures), f"Processed {i}/{len(futures)} leagues")
@@ -935,9 +1060,10 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         for j, lg in enumerate(failed, 1):
             for attempt in range(2):          # up to two more tries per league
                 try:
-                    table, weeks = process(lg)
+                    table, weeks, playoffs = process(lg)
                     frames.append(table)
                     week_frames.append(weeks)
+                    playoff_frames.append(playoffs)
                     break
                 except Exception as exc:
                     if attempt == 1:
@@ -948,7 +1074,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
 
     standings = pd.concat([f for f in frames if not f.empty], ignore_index=True) if frames else pd.DataFrame()
     if standings.empty:
-        return pd.DataFrame(), standings, users, errors, pd.DataFrame()
+        return pd.DataFrame(), standings, users, errors, pd.DataFrame(), pd.DataFrame()
 
     # 4. tag the searched users' teams (owner or co-owner)
     tagged = []
@@ -978,7 +1104,20 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
             part.insert(0, "username", user.get("username"))
             parts.append(part)
         my_weeks = pd.concat(parts, ignore_index=True)
-    return my_teams, standings, users, errors, my_weeks
+
+    # 6. playoff rows for the searched users' teams
+    my_playoffs = pd.DataFrame()
+    allpo = [f for f in playoff_frames if f is not None and not f.empty]
+    if allpo:
+        po = pd.concat(allpo, ignore_index=True)
+        parts = []
+        for uid, user in users.items():
+            mask = (po["owner_id"] == uid) | po["co_owner_ids"].apply(lambda c: isinstance(c, list) and uid in c)
+            part = po[mask].copy()
+            part.insert(0, "username", user.get("username"))
+            parts.append(part)
+        my_playoffs = pd.concat(parts, ignore_index=True)
+    return my_teams, standings, users, errors, my_weeks, my_playoffs
 
 
 EXPORT_COLUMNS = [
