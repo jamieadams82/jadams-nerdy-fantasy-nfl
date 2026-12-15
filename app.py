@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-15.2"
+EXPECTED_DATA_VERSION = "2026-12-15.3"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -357,7 +357,7 @@ if not query or not query[0]:
 season_label = "-".join(map(str, sorted({query[1][0], query[1][-1]})))
 with st.spinner(f"Pulling {season_label} leagues from Sleeper…"):
     result = load(*query, _data_code_version())
-if len(result) != 5 or getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSION:
+if len(result) != 6 or getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSION:
     import os
     try:
         size = f"{os.path.getsize(sd.__file__) / 1024:.0f} KB"
@@ -369,7 +369,7 @@ if len(result) != 5 or getattr(sd, "DATA_VERSION", None) != EXPECTED_DATA_VERSIO
     st.caption(f"The app is reading `{sd.__file__}` ({size}, version "
                f"{getattr(sd, 'DATA_VERSION', 'none')}). The latest is about 45 KB, version {EXPECTED_DATA_VERSION}.")
     st.stop()
-my_teams, standings, users, errors, my_weeks = result
+my_teams, standings, users, errors, my_weeks, my_playoffs = result
 
 for err in errors:
     st.warning(err)
@@ -502,7 +502,15 @@ if not wk.empty:
     wk = wk.assign(league_label=wk["league_name"] + ((" (" + wk["season"].astype(str) + ")")
                                                       if multi_season else ""))
 
-tab_names = (["My leagues", "Gameweeks", "Charts", "League table", "Compare users"]
+# Playoff rows that match the sidebar filters
+po = my_playoffs
+if not po.empty:
+    keep_po = set(zip(df["username"], df["league_id"]))
+    po = po[[k in keep_po for k in zip(po["username"], po["league_id"])]]
+    po = po.assign(league_label=po["league_name"] + ((" (" + po["season"].astype(str) + ")")
+                                                      if multi_season else ""))
+
+tab_names = (["My leagues", "Playoffs", "Gameweeks", "Charts", "League table", "Compare users"]
              + (["Seasons"] if multi_season else []) + ["Export"])
 tabs = dict(zip(tab_names, st.tabs(tab_names)))
 tab_leagues, tab_charts, tab_league, tab_users, tab_export = (
@@ -563,6 +571,96 @@ with tab_leagues:
 # ---------------------------------------------------------------------------
 # Tab: gameweeks (row-level, one row per team per week)
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Tab: playoffs (Standard leagues whose regular season is over)
+# ---------------------------------------------------------------------------
+
+PO_STATUS_ORDER = ["Playing", "Bye", "Through", "Champion", "Runner-up", "Playing 3rd place game",
+                   "Playing 5th place game", "Finished 3rd", "Finished 4th", "Finished 5th", "Finished 6th",
+                   "Eliminated", "Consolation winner", "Consolation runner-up"]
+PO_COLOURS = {"Winners": "#00aacc", "Consolation": "#a970ff"}
+
+with tabs["Playoffs"]:
+    if my_playoffs.empty:
+        st.info("No playoff brackets yet. This tab fills in once a Standard league's regular season is over "
+                "and Sleeper has set its playoff bracket.")
+    elif po.empty:
+        st.info("No playoff teams match these filters.")
+    else:
+        show_cons = st.toggle("Show consolation bracket", value=False,
+                              help="Also show teams that missed the playoffs and are playing in the consolation "
+                                   "bracket.")
+        view = po if show_cons else po[po["bracket"] == "Winners"]
+        win = po[po["bracket"] == "Winners"]
+        week_txt = f" (week {int(win['playoff_week'].dropna().iloc[0])})" if win["playoff_week"].notna().any() else ""
+
+        t = st.columns(5)
+        t[0].metric("Still alive", f"{int((win['still_alive'] == 'Yes').sum())} of {len(win)}",
+                    help="Teams still in with a chance of the title (playing or on a bye).")
+        t[1].metric("Playing this week" + week_txt, int(((win["playing_this_week"] == "Yes")
+                                                         & (win["playoff_stage_status"] == "Playing")).sum()))
+        t[2].metric("Bye this round", int((win["playoff_stage_status"] == "Bye").sum()))
+        t[3].metric("Eliminated", int(((win["still_alive"] == "No")
+                                        & (win["playoff_stage_status"] != "Champion")).sum()),
+                    help="Out of the title race, including teams now in a 3rd or 5th place game.")
+        t[4].metric("Champion", int((win["playoff_stage_status"] == "Champion").sum()))
+        if show_cons:
+            cons = po[po["bracket"] == "Consolation"]
+            st.caption(f"Consolation bracket: {len(cons)} teams, "
+                       f"{int((cons['playoff_stage_status'] == 'Playing').sum())} playing this week.")
+
+        # chart: where the playoff teams stand
+        statuses = [x for x in PO_STATUS_ORDER if x in set(view["playoff_stage_status"])] + sorted(
+            set(view["playoff_stage_status"]) - set(PO_STATUS_ORDER))
+        counts = view.groupby(["playoff_stage_status", "bracket"]).size().unstack(fill_value=0)
+        counts = counts.reindex(statuses, fill_value=0)
+        fig = go.Figure()
+        for br in [b for b in ["Winners", "Consolation"] if b in counts.columns]:
+            vals = counts[br]
+            fig.add_bar(name=br, y=counts.index, x=vals, orientation="h",
+                        marker=dict(color=PO_COLOURS[br], line=dict(color=BG, width=2)),
+                        text=[str(v) if v else "" for v in vals], textposition="inside",
+                        insidetextanchor="middle", textangle=0,
+                        textfont=dict(color=BG, size=13, weight="bold"),
+                        hovertemplate=f"%{{y}} · {br}: %{{x}} teams<extra></extra>")
+        totals = counts.sum(axis=1)
+        for status, total in totals.items():
+            fig.add_annotation(y=status, x=total, text=str(int(total)), showarrow=False, xanchor="left",
+                               xshift=6, font=dict(color=INK, size=13))
+        style(fig, 60 + 38 * len(statuses))
+        fig.update_layout(barmode="stack", bargap=0.3, legend_traceorder="normal",
+                          showlegend=len(counts.columns) > 1, xaxis_title="Teams")
+        fig.update_yaxes(categoryorder="array", categoryarray=statuses[::-1], title=None,
+                         gridcolor="rgba(0,0,0,0)")
+        fig.update_xaxes(gridcolor=GRID, showgrid=True, range=[0, max(1, totals.max()) * 1.12])
+        st.subheader("Where your playoff teams stand")
+        st.plotly_chart(fig, width="stretch")
+
+        f_po = st.multiselect("Playoff status", statuses, default=[], placeholder="All statuses")
+        table_rows = view[view["playoff_stage_status"].isin(f_po)] if f_po else view
+        order = {x: i for i, x in enumerate(PO_STATUS_ORDER)}
+        table_rows = table_rows.assign(_o=table_rows["playoff_stage_status"].map(order).fillna(99)).sort_values(
+            ["bracket", "_o", "league_label"], ascending=[False, True, True])
+        po_cols = (["username"] if multi_user else []) + [
+            "league_label", "team_name", "bracket", "seed", "record", "playoff_round", "playoff_stage_status",
+            "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week"]
+        st.dataframe(
+            table_rows[po_cols], hide_index=True, width="stretch", height=min(640, 38 + 35 * len(table_rows)),
+            column_config={
+                "username": "User", "league_label": "League", "team_name": "Team", "bracket": "Bracket",
+                "seed": st.column_config.NumberColumn("Seed", format="%d",
+                                                      help="Regular-season finish as calculated by the app"),
+                "record": "Record", "playoff_round": "Round", "playoff_stage_status": "Status",
+                "opponent_team": "Opponent",
+                "opponent_seed": st.column_config.NumberColumn("Opp seed", format="%d"),
+                "points_this_week": st.column_config.NumberColumn("Points", format="%.2f",
+                                                                  help="Live score this week"),
+                "opponent_points_this_week": st.column_config.NumberColumn("Opp points", format="%.2f"),
+            },
+        )
+        st.caption("Standard competition leagues only. Seeds are the regular-season finish as the app ranks it, "
+                   "so a tie could be seeded differently in Sleeper. Points are live for this week's games.")
 
 with tabs["Gameweeks"]:
     if my_weeks.empty:
@@ -1004,3 +1102,7 @@ with tab_export:
         st.download_button("Download gameweek data (CSV)",
                            wk.reindex(columns=sd.GAMEWEEK_COLUMNS).to_csv(index=False).encode(),
                            f"sleeper_gameweeks_{season_label}.csv", "text/csv")
+    if not po.empty:
+        st.download_button("Download playoff data (CSV)",
+                           po.reindex(columns=sd.PLAYOFF_COLUMNS).to_csv(index=False).encode(),
+                           f"sleeper_playoffs_{season_label}.csv", "text/csv")
