@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-15.1"
+DATA_VERSION = "2026-12-15.2"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -645,13 +645,15 @@ def league_standings(league: dict, members: list, rosters: list,
             "wins": wins, "losses": losses, "ties": ties,
             "points_for": _pts(s, "fpts"),
             "points_against": _pts(s, "fpts_against"),
-            "max_points_for": _pts(s, "ppts"),
+            # Max PF: best possible lineup each week (Sleeper's "ppts"); 0 means Sleeper doesn't provide it
+            "max_points_for": _pts(s, "ppts") or None,
         })
 
     df = pd.DataFrame(rows)
     if df.empty:
         return df
 
+    df["max_points_for"] = pd.to_numeric(df["max_points_for"], errors="coerce")
     n = len(df)
     playoff_teams = settings.get("playoff_teams") or max(1, n // 2)
 
@@ -985,9 +987,9 @@ EXPORT_COLUMNS = [
     "league_size_band", "playoff_teams", "median_game", "roster_id", "team_name", "co_owned",
     "ranking_basis", "current_position", "standing_tier", "automatic_bye", "summer_slam_advancing", "qualified_for_playoffs", "clinched_playoffs", "clinch_basis", "playoff_status",
     "regular_season_games_left", "in_playoff_position", "games_back_of_playoffs", "points_back_of_playoffs",
-    "finish_percentile", "record", "wins", "losses", "ties", "win_pct", "points_for",
+    "finish_percentile", "record", "wins", "losses", "ties", "win_pct", "points_for", "max_points_for",
     "points_against", "point_diff", "points_per_week", "pf_rank", "pa_rank", "pf_vs_avg_pct",
-    "pa_vs_avg_pct", "scoring_tier", "max_points_for", "lineup_efficiency_pct",
+    "pa_vs_avg_pct", "scoring_tier", "lineup_efficiency_pct",
     "expected_wins", "all_play_record", "all_play_win_pct", "wins_vs_expected", "luck",
     "sos_played_pct", "sos_played_rank", "sos_played_tier",
     "sos_remaining_pct", "sos_remaining_rank", "sos_remaining_tier", "sos_games_remaining",
