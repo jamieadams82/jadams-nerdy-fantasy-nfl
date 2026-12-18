@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-15.3"
+DATA_VERSION = "2026-12-18.2"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -111,6 +111,70 @@ def get_losers_bracket(league_id: str) -> list[dict]:
         return sleeper_api(f"league/{league_id}/losers_bracket") or []
     except Exception:
         return []
+
+
+_POS_CACHE: dict = {"t": 0, "data": {}}
+
+
+def get_player_positions() -> dict[str, list[str]]:
+    """{player_id: eligible fantasy positions}, cached for 24 hours (Sleeper asks for at most one fetch a day)."""
+    if time.time() - _POS_CACHE["t"] > 86400 or not _POS_CACHE["data"]:
+        raw = sleeper_api("players/nfl") or {}
+        _POS_CACHE["data"] = {pid: (p.get("fantasy_positions") or [p.get("position")] if p.get("position") else [])
+                              for pid, p in raw.items()}
+        _POS_CACHE["teams"] = {pid: p.get("team") for pid, p in raw.items()}
+        _POS_CACHE["t"] = time.time()
+    return _POS_CACHE["data"]
+
+
+def get_player_teams() -> dict[str, str]:
+    get_player_positions()
+    return _POS_CACHE.get("teams", {})
+
+
+def score_stats(stat_line: dict, scoring: dict) -> float:
+    """Fantasy points for a stat line under a league's scoring settings (matches Sleeper's own figures)."""
+    return sum(v * scoring[k] for k, v in (stat_line or {}).items()
+               if k in scoring and isinstance(v, (int, float)))
+
+
+def get_week_projection_inputs(season: int, week: int) -> dict:
+    """This week's player projections and live stats (one call each, shared by every league)."""
+    try:
+        proj = sleeper_api(f"projections/nfl/regular/{season}/{week}") or {}
+    except Exception:
+        proj = {}
+    try:
+        stats = sleeper_api(f"stats/nfl/regular/{season}/{week}") or {}
+    except Exception:
+        stats = {}
+    # NFL game status by team this week: pre_game / in_game / complete
+    status: dict[str, str] = {}
+    try:
+        r = _session.get(f"https://api.sleeper.app/schedule/nfl/regular/{season}", timeout=TIMEOUT)
+        if r.ok:
+            for g in r.json() or []:
+                if g.get("week") == week:
+                    for side in ("home", "away"):
+                        status[g.get(side)] = g.get("status")
+    except Exception:
+        pass
+    return {"proj": proj, "stats": stats, "game_status": status}
+
+
+def get_player_index() -> dict[str, dict]:
+    """
+    {player_id: {"name", "position", "team"}} for every NFL player Sleeper knows.
+    Sleeper asks apps to fetch this large list at most once a day, so the app caches it for 24 hours.
+    """
+    out = {}
+    for pid, p in (sleeper_api("players/nfl") or {}).items():
+        name = p.get("full_name") or " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+        if not name and p.get("position") == "DEF":
+            name = f"{p.get('team') or pid} Defense"
+        if name:
+            out[pid] = {"name": name, "position": p.get("position") or "", "team": p.get("team") or "FA"}
+    return out
 
 
 def get_matchups(league_id: str, week: int) -> list[dict]:
@@ -649,6 +713,7 @@ def league_standings(league: dict, members: list, rosters: list,
             "co_owner_ids": roster.get("co_owners") or [],
             "roster_id": roster["roster_id"],
             "owner_display_name": member.get("display_name"),
+            "players": list(roster.get("players") or []),   # current roster (Sleeper player ids)
             "team_name": metadata.get("team_name") or member.get("display_name") or f"Team {roster['roster_id']}",
             "wins": wins, "losses": losses, "ties": ties,
             "points_for": _pts(s, "fpts"),
@@ -940,7 +1005,56 @@ def bracket_rows(bracket: list[dict], bracket_name: str, week_points: dict[int, 
     return rows
 
 
-def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict) -> pd.DataFrame:
+SLOT_ELIGIBLE = {
+    "QB": {"QB"}, "RB": {"RB"}, "WR": {"WR"}, "TE": {"TE"}, "K": {"K"}, "DEF": {"DEF"},
+    "FLEX": {"RB", "WR", "TE"}, "WRRB_FLEX": {"WR", "RB"}, "REC_FLEX": {"WR", "TE"},
+    "SUPER_FLEX": {"QB", "RB", "WR", "TE"}, "DL": {"DL", "DE", "DT"}, "LB": {"LB"}, "DB": {"DB", "CB", "S"},
+    "IDP_FLEX": {"DL", "DE", "DT", "LB", "DB", "CB", "S"},
+}
+
+
+def projected_team_points(matchup: dict, league: dict, inputs: dict, positions: dict) -> float | None:
+    """
+    Projected final score this week, updating through the gameweek:
+      game complete     -> the player's actual points
+      game in progress  -> actual points so far, or his projection if that is higher
+      game not started  -> his projection (0 if Sleeper has none, e.g. ruled out)
+    Best ball: best possible lineup from the roster. Managed: the starters that were set.
+    """
+    if not matchup or not inputs.get("proj"):
+        return None
+    sc = league.get("scoring_settings") or {}
+    stats, proj = inputs.get("stats", {}), inputs.get("proj", {})
+    game_status, teams = inputs.get("game_status", {}), get_player_teams()
+
+    def pts(pid):
+        actual = score_stats(stats.get(pid), sc)
+        projected = score_stats(proj.get(pid), sc)
+        state = game_status.get(teams.get(pid))
+        if state == "complete":
+            return actual
+        if state == "in_game":
+            return max(actual, projected)
+        if state == "pre_game":
+            return projected
+        return actual if (stats.get(pid) or {}).get("gp") else projected   # status unknown
+
+    if (league.get("settings") or {}).get("best_ball") == 1:
+        slots = [s for s in (league.get("roster_positions") or []) if s in SLOT_ELIGIBLE]
+        slots.sort(key=lambda s: len(SLOT_ELIGIBLE[s]))            # fill the strictest slots first
+        pool = {pid: pts(pid) for pid in (matchup.get("players") or [])}
+        total = 0.0
+        for slot in slots:
+            ok = [pid for pid in pool if set(positions.get(pid) or []) & SLOT_ELIGIBLE[slot]]
+            if ok:
+                best = max(ok, key=pool.get)
+                total += pool.pop(best)
+        return round(total, 2)
+    return round(sum(pts(pid) for pid in (matchup.get("starters") or []) if pid and pid != "0"), 2)
+
+
+def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict,
+                   projection_inputs: dict | None = None) -> pd.DataFrame:
     """Playoff rows for a Standard league whose regular season is over and bracket is set."""
     if table.empty or table["competition"].iloc[0] != "Standard" or not has_playoffs(league):
         return pd.DataFrame()
@@ -949,11 +1063,28 @@ def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict) -> pd.Dat
     lid = league["league_id"]
     winners, losers = get_winners_bracket(lid), get_losers_bracket(lid)
     week_points: dict[int, float] = {}
+    week_proj: dict[int, float | None] = {}
     same_season = str(nfl_state.get("season")) == str(league.get("season"))
     if same_season and nfl_state.get("week"):
+        positions = get_player_positions() if projection_inputs else {}
         for m in get_matchups(lid, int(nfl_state["week"])):
             week_points[m["roster_id"]] = round(m.get("points") or 0, 2)
+            if projection_inputs:
+                week_proj[m["roster_id"]] = projected_team_points(m, league, projection_inputs, positions)
     rows = bracket_rows(winners, "Winners", week_points) + bracket_rows(losers, "Consolation", week_points)
+    for r in rows:
+        if r["playing_this_week"] == "Yes" and r["opponent_roster_id"] is not None:
+            mine, theirs = week_proj.get(r["roster_id"]), week_proj.get(r["opponent_roster_id"])
+            r["projected_points"], r["opponent_projected_points"] = mine, theirs
+            r["projected_result"] = (None if mine is None or theirs is None
+                                     else "Win" if mine > theirs else "Lose" if mine < theirs else "Too close")
+        else:
+            r["projected_points"] = r["opponent_projected_points"] = r["projected_result"] = None
+        # projected to advance: on a bye, or projected to win a title-race match this week
+        r["projected_to_advance"] = ("Yes" if r["playoff_stage_status"] in ("Bye", "Through")
+                                     or (r["playoff_stage_status"] == "Playing" and r["projected_result"] == "Win")
+                                     else "No" if r["playoff_stage_status"] == "Playing" and r["projected_result"]
+                                     else None)
     if not rows:
         return pd.DataFrame()
     po = pd.DataFrame(rows)
@@ -976,6 +1107,7 @@ PLAYOFF_COLUMNS = [
     "username", "season", "league_name", "league_id", "bracket", "team_name", "seed", "record",
     "playoff_round", "playoff_stage_status", "still_alive", "playing_this_week", "playoff_week",
     "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week",
+    "projected_points", "opponent_projected_points", "projected_result", "projected_to_advance",
     "league_size", "playoff_teams", "league_format",
 ]
 
@@ -1029,6 +1161,11 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
     progress(0.10, f"Found {len(leagues)} league(s)")
 
     # 3. members, rosters (and optionally all-play) for each league
+    proj_inputs = None
+    if nfl_state.get("season_type") in ("regular", "post") and nfl_state.get("week") \
+            and int(nfl_state.get("season") or 0) in seasons:
+        proj_inputs = get_week_projection_inputs(int(nfl_state["season"]), int(nfl_state["week"]))
+
     def process(league: dict):
         members, rosters = get_league_members_and_rosters(league["league_id"])
         ap = all_play(league, nfl_state) if include_all_play else None
@@ -1038,7 +1175,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         def loader(lg, games_played, median):
             return remaining_fixtures(lg, games_played, median, weekly_rows)
         table = league_standings(league, members, rosters, ap, nfl_state, bracket, loader)
-        return table, build_gameweeks(weekly_rows, table), build_playoffs(league, table, nfl_state)
+        return table, build_gameweeks(weekly_rows, table), build_playoffs(league, table, nfl_state, proj_inputs)
 
     frames, week_frames, playoff_frames, failed = [], [], [], []
     with ThreadPoolExecutor(MAX_WORKERS) as pool:
