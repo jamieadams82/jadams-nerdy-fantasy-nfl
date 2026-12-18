@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-15.3"
+EXPECTED_DATA_VERSION = "2026-12-18.2"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -67,6 +67,15 @@ def _data_code_version() -> str:
 @st.cache_data(ttl=600, show_spinner=False)
 def load(usernames: tuple[str, ...], seasons: tuple[int, ...], all_play: bool, code_version: str):
     return sd.build_dataset(usernames, seasons, all_play)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def player_index():
+    """Player names (Sleeper asks for this big list to be fetched at most once a day)."""
+    try:
+        return sd.get_player_index()
+    except Exception:
+        return {}
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
@@ -391,6 +400,20 @@ def multiselect(label: str, col: str, order: list | None = None):
 
 
 with st.sidebar:
+    st.header("Player search")
+    _pidx = player_index()
+    _owned = sorted({pid for ps in my_teams["players"] for pid in (ps or [])},
+                    key=lambda pid: (_pidx.get(pid, {}).get("name") or pid).lower())
+
+    def _player_label(pid):
+        p = _pidx.get(pid)
+        return f"{p['name']} ({p['position']}, {p['team']})" if p else f"Player {pid}"
+
+    f_player = st.selectbox("Player", _owned, index=None, placeholder="Type a player's name",
+                            format_func=_player_label,
+                            help="Players on any of the loaded teams. Shows how many of your teams have him.")
+    only_player = st.toggle("Only show teams with this player", value=False, disabled=f_player is None)
+
     st.header("Filters")
     f_season = multiselect("Season", "season", sorted(my_teams["season"].unique(), reverse=True)) \
         if my_teams["season"].nunique() > 1 else []
@@ -436,6 +459,22 @@ if f_league:
     df = df[df["league_id"].isin(f_league)]
 if f_name:
     df = df[df["league_name"].str.contains(f_name, case=False, na=False)]
+
+# Player search: how many teams have the chosen player (counted before the "only these teams" switch)
+has_player = None
+player_name = None
+if f_player:
+    player_name = _pidx.get(f_player, {}).get("name") or f_player
+    has_player = df["players"].apply(lambda ps: f_player in (ps or []))
+    exp_all, n_all = int(has_player.sum()), len(df)
+    q_mask = df["qualified_for_playoffs"] == "Yes"
+    exp_q, n_q = int((has_player & q_mask).sum()), int(q_mask.sum())
+    if only_player:
+        df = df[has_player]
+        has_player = has_player[has_player]
+        if df.empty:
+            st.info(f"None of the teams in view have {player_name}.")
+            st.stop()
 
 if df.empty:
     st.info("No leagues match these filters.")
@@ -492,6 +531,17 @@ n_ss_adv = ss.loc[ss["summer_slam_advancing"] == "Yes", "league_id"].nunique()
 p[3].metric("Summer Slam advancing", f"{n_ss_adv} of {n_ss}" if n_ss else "–",
             help="Summer Slam leagues where a searched team is currently 1st or 2nd (ranked by points for).")
 p[3].caption(f"{n_ss_adv / n_ss:.0%} of Summer Slam leagues" if n_ss else "No Summer Slam leagues in view")
+
+# Row 3: player search (only when a player is picked)
+if f_player:
+    pct = lambda a, b: f"{a / b:.0%}" if b else "–"
+    pr = st.columns(4)
+    pr[0].metric(f"Teams with {player_name}", f"{exp_all} ({pct(exp_all, n_all)})",
+                 help="Teams in view (after the sidebar filters) whose current roster has this player.")
+    pr[0].caption(f"of {n_all} teams")
+    pr[1].metric(f"Qualified teams with {player_name}", f"{exp_q} ({pct(exp_q, n_q)})" if n_q else "–",
+                 help="Standard-competition teams qualified for the playoffs that have this player.")
+    pr[1].caption(f"of {n_q} qualified teams" if n_q else "No qualified teams in view")
 
 # Gameweek rows that match the sidebar filters (same users and leagues as the season view)
 wk = my_weeks
@@ -595,7 +645,7 @@ with tabs["Playoffs"]:
         win = po[po["bracket"] == "Winners"]
         week_txt = f" (week {int(win['playoff_week'].dropna().iloc[0])})" if win["playoff_week"].notna().any() else ""
 
-        t = st.columns(5)
+        t = st.columns(6)
         t[0].metric("Still alive", f"{int((win['still_alive'] == 'Yes').sum())} of {len(win)}",
                     help="Teams still in with a chance of the title (playing or on a bye).")
         t[1].metric("Playing this week" + week_txt, int(((win["playing_this_week"] == "Yes")
@@ -605,6 +655,30 @@ with tabs["Playoffs"]:
                                         & (win["playoff_stage_status"] != "Champion")).sum()),
                     help="Out of the title race, including teams now in a 3rd or 5th place game.")
         t[4].metric("Champion", int((win["playoff_stage_status"] == "Champion").sum()))
+        n_adv = int((win["projected_to_advance"] == "Yes").sum()) if "projected_to_advance" in win else 0
+        n_alive_now = int((win["still_alive"] == "Yes").sum())
+        t[5].metric("Projected to advance", f"{n_adv} ({n_adv / n_alive_now:.0%})" if n_alive_now else "–",
+                    help="Teams on a bye plus teams projected to win this week's match. Projected score = points "
+                         "already scored + projections for players still to play (each league's own scoring; "
+                         "best ball uses the best possible lineup). Updates through the gameweek.")
+        if n_alive_now:
+            n_bye_now = int((win["playoff_stage_status"] == "Bye").sum())
+            t[5].caption(f"of {n_alive_now} still alive · {n_bye_now} on a bye, {n_adv - n_bye_now} projected wins")
+        if f_player:
+            roster_of = {(lid, rid): ps for lid, rid, ps in zip(my_teams["league_id"], my_teams["roster_id"],
+                                                                 my_teams["players"])}
+            win_has = [f_player in (roster_of.get((lid, rid)) or [])
+                       for lid, rid in zip(win["league_id"], win["roster_id"])]
+            alive = win["still_alive"] == "Yes"
+            n_alive = int(alive.sum())
+            a_has = int((alive & pd.Series(win_has, index=win.index)).sum())
+            q_has = int(sum(win_has))
+            pt = st.columns(5)
+            pt[0].metric(f"Still-alive teams with {player_name}",
+                         f"{a_has} ({a_has / n_alive:.0%})" if n_alive else "–")
+            pt[0].caption(f"of {n_alive} still alive")
+            pt[1].metric(f"Playoff teams with {player_name}", f"{q_has} ({q_has / len(win):.0%})" if len(win) else "–")
+            pt[1].caption(f"of {len(win)} in the playoffs")
         if show_cons:
             cons = po[po["bracket"] == "Consolation"]
             st.caption(f"Consolation bracket: {len(cons)} teams, "
@@ -644,7 +718,8 @@ with tabs["Playoffs"]:
             ["bracket", "_o", "league_label"], ascending=[False, True, True])
         po_cols = (["username"] if multi_user else []) + [
             "league_label", "team_name", "bracket", "seed", "record", "playoff_round", "playoff_stage_status",
-            "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week"]
+            "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week",
+            "projected_points", "opponent_projected_points", "projected_result"]
         st.dataframe(
             table_rows[po_cols], hide_index=True, width="stretch", height=min(640, 38 + 35 * len(table_rows)),
             column_config={
@@ -657,10 +732,16 @@ with tabs["Playoffs"]:
                 "points_this_week": st.column_config.NumberColumn("Points", format="%.2f",
                                                                   help="Live score this week"),
                 "opponent_points_this_week": st.column_config.NumberColumn("Opp points", format="%.2f"),
+                "projected_points": st.column_config.NumberColumn(
+                    "Projected", format="%.2f", help="Points scored so far + projections for players still to play"),
+                "opponent_projected_points": st.column_config.NumberColumn("Opp projected", format="%.2f"),
+                "projected_result": "Projected result",
             },
         )
         st.caption("Standard competition leagues only. Seeds are the regular-season finish as the app ranks it, "
-                   "so a tie could be seeded differently in Sleeper. Points are live for this week's games.")
+                   "so a tie could be seeded differently in Sleeper. Points are live for this week's games. "
+                   "Projections use Sleeper's player projections: a player Sleeper hasn't projected (for example "
+                   "questionable or ruled out) counts as 0 until his game starts.")
 
 with tabs["Gameweeks"]:
     if my_weeks.empty:
@@ -1095,7 +1176,7 @@ with tab_export:
     st.write(f"{len(out)} rows with the current filters applied.")
     st.download_button("Download my leagues (CSV)", out.to_csv(index=False).encode(),
                        f"sleeper_standings_{season_label}.csv", "text/csv", type="primary")
-    full = standings[standings["league_id"].isin(df["league_id"])].drop(columns=["co_owner_ids"])
+    full = standings[standings["league_id"].isin(df["league_id"])].drop(columns=["co_owner_ids", "players"], errors="ignore")
     st.download_button("Download full league tables (CSV)", full.to_csv(index=False).encode(),
                        f"sleeper_full_standings_{season_label}.csv", "text/csv")
     if not wk.empty:
