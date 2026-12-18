@@ -359,6 +359,102 @@ a.donate:focus-visible { outline:2px solid #00e5ff; outline-offset:4px; border-r
 
 donate_col.markdown(donate_button(), unsafe_allow_html=True)
 
+
+# ---------------------------------------------------------------------------
+# Seasonal: grumpy Santa flying across the top of the page (switches itself off on 1 Jan 2027)
+# ---------------------------------------------------------------------------
+SANTA_UNTIL = date(2027, 1, 1)
+
+
+def _uk_today() -> date:
+    try:
+        from zoneinfo import ZoneInfo
+        from datetime import datetime
+        return datetime.now(ZoneInfo("Europe/London")).date()
+    except Exception:
+        return date.today()
+
+
+def santa_banner() -> str:
+    return """
+<style>
+.santa-sky { position:relative; height:136px; overflow:hidden; margin:-6px 0 4px; pointer-events:none;
+             border-radius:10px; background:linear-gradient(180deg, rgba(169,112,255,.10), rgba(0,229,255,.03)); }
+.santa-sky .star { position:absolute; width:2px; height:2px; background:#e8e6ff; border-radius:50%; opacity:.6;
+                   animation:twinkle 2.6s ease-in-out infinite; }
+.santa-fly { position:absolute; top:34px; left:-360px; width:340px; animation:fly 16s linear infinite; }
+.santa-fly svg { width:340px; height:96px; overflow:visible; filter:drop-shadow(0 0 6px rgba(255,42,109,.45)); }
+.santa-bob { animation:bob 1.4s ease-in-out infinite; transform-origin:center; }
+.ball { animation:drop 16s linear infinite; transform-box:fill-box; transform-origin:center; }
+.bubble { animation:say 16s linear infinite; }
+@keyframes fly    { from { transform:translateX(0); } to { transform:translateX(calc(100vw + 420px)); } }
+@keyframes bob    { 0%,100% { transform:translateY(0); } 50% { transform:translateY(5px); } }
+@keyframes twinkle{ 0%,100% { opacity:.15; } 50% { opacity:.8; } }
+@keyframes drop   { 0%,30% { transform:translate(0,0); opacity:0; } 31% { opacity:1; }
+                    45% { transform:translate(-40px,70px) rotate(-200deg); opacity:1; } 46%,100% { opacity:0; } }
+@keyframes say    { 0%,8% { opacity:0; } 12%,40% { opacity:1; } 44%,100% { opacity:0; } }
+@media (prefers-reduced-motion: reduce) {
+  .santa-fly { animation:none; left:auto; right:16px; }
+  .santa-bob, .ball, .bubble, .santa-sky .star { animation:none; }
+  .ball { opacity:0; } .bubble { opacity:1; }
+}
+</style>
+<div class="santa-sky" aria-hidden="true">
+  <span class="star" style="left:8%;top:18%"></span><span class="star" style="left:22%;top:62%;animation-delay:.6s"></span>
+  <span class="star" style="left:37%;top:28%;animation-delay:1.2s"></span><span class="star" style="left:55%;top:70%;animation-delay:.3s"></span>
+  <span class="star" style="left:68%;top:22%;animation-delay:1.8s"></span><span class="star" style="left:83%;top:55%;animation-delay:.9s"></span>
+  <span class="star" style="left:93%;top:15%;animation-delay:2.1s"></span>
+  <div class="santa-fly"><svg viewBox="0 0 340 96" role="img">
+    <g class="santa-bob">
+      <!-- reindeer (glowing red nose) -->
+      <g transform="translate(250,30)">
+        <path d="M0 30 q10-14 34-12 q16 2 22 12 l-6 4 q-8-6-18-5 q-18 2-26 6z" fill="#8a5a3c"/>
+        <path d="M6 32 l-4 22 M16 34 l-2 20 M36 32 l4 22 M46 30 l6 20" stroke="#6b4429" stroke-width="4" stroke-linecap="round"/>
+        <path d="M52 20 q8-10 16-6 q6 4 2 12 q-6 6-14 4z" fill="#8a5a3c"/>
+        <path d="M58 12 l-4-10 m4 10 l6-9 m-10 2 l-4-4 m12 4 l5-4" stroke="#d8c3a5" stroke-width="2.5" stroke-linecap="round"/>
+        <circle cx="72" cy="23" r="4" fill="#ff2a6d"><animate attributeName="opacity" values="1;.4;1" dur="1s" repeatCount="indefinite"/></circle>
+        <circle cx="62" cy="17" r="1.6" fill="#0d0221"/>
+      </g>
+      <!-- reins -->
+      <path d="M150 46 q60-18 104-6" stroke="#00e5ff" stroke-width="1.6" fill="none" opacity=".8"/>
+      <!-- sleigh -->
+      <path d="M40 58 h112 q14 0 14-14 v-6 h-10 v6 q0 4-4 4 h-102 q-10 0-14 10z" fill="#ff2a6d"/>
+      <path d="M30 74 h126 q12 0 16-10" stroke="#e8e6ff" stroke-width="3" fill="none" stroke-linecap="round"/>
+      <path d="M58 58 v16 M136 58 v16" stroke="#e8e6ff" stroke-width="3"/>
+      <!-- sack of footballs -->
+      <ellipse cx="62" cy="38" rx="20" ry="16" fill="#a970ff"/>
+      <ellipse cx="58" cy="25" rx="9" ry="5" fill="#8b5a2b" transform="rotate(-20 58 25)"/>
+      <path d="M54 24 h8" stroke="#fff" stroke-width="1.2"/>
+      <!-- grumpy santa -->
+      <rect x="96" y="30" width="34" height="20" rx="6" fill="#d7263d"/>
+      <rect x="96" y="40" width="34" height="4" fill="#0d0221"/>
+      <circle cx="113" cy="22" r="11" fill="#f2c9a5"/>
+      <path d="M102 24 q11 22 22 0 q-3 10-11 12 q-8-2-11-12z" fill="#f4f4f8"/>
+      <path d="M100 16 q13-18 28-2 l-6 2 q-8-8-17 2z" fill="#d7263d"/>
+      <circle cx="129" cy="10" r="3.5" fill="#f4f4f8"/>
+      <path d="M100 15 h26" stroke="#f4f4f8" stroke-width="4" stroke-linecap="round"/>
+      <rect x="104" y="18" width="8" height="5" rx="1.5" fill="#00e5ff"/><rect x="114" y="18" width="8" height="5" rx="1.5" fill="#00e5ff"/>
+      <path d="M112 20 h2" stroke="#00e5ff" stroke-width="1.5"/>
+      <path d="M104 16 l7 1.5 M122 16 l-7 1.5" stroke="#4a2c1a" stroke-width="1.8" stroke-linecap="round"/>
+      <path d="M109 28 q4-2 8 0" stroke="#7a2e2e" stroke-width="1.6" fill="none"/>
+      <path d="M130 34 q12-2 18 8" stroke="#d7263d" stroke-width="6" stroke-linecap="round" fill="none"/>
+    </g>
+    <!-- fumbled football -->
+    <g class="ball"><ellipse cx="70" cy="52" rx="8" ry="4.5" fill="#8b5a2b"/><path d="M66 52 h8" stroke="#fff" stroke-width="1.1"/></g>
+    <!-- speech bubble -->
+    <g class="bubble">
+      <rect x="128" y="-22" width="104" height="24" rx="8" fill="#0d0221" stroke="#00e5ff" stroke-width="1.5"/>
+      <path d="M140 2 l-6 10 l12-10z" fill="#0d0221" stroke="#00e5ff" stroke-width="1.5"/>
+      <text x="180" y="-6" text-anchor="middle" font-size="12" font-weight="700" fill="#e8e6ff"
+            font-family="sans-serif">Ho ho… NO.</text>
+    </g>
+  </svg></div>
+</div>"""
+
+
+if _uk_today() < SANTA_UNTIL:
+    st.markdown(santa_banner(), unsafe_allow_html=True)
+
 if not query or not query[0]:
     st.info("Enter one or more Sleeper usernames in the sidebar, then press **Load leagues**.")
     st.stop()
