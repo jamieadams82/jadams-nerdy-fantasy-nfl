@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-18.2"
+DATA_VERSION = "2026-12-20.1"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -1053,8 +1053,36 @@ def projected_team_points(matchup: dict, league: dict, inputs: dict, positions: 
     return round(sum(pts(pid) for pid in (matchup.get("starters") or []) if pid and pid != "0"), 2)
 
 
+def current_week_number(league: dict, nfl_state: dict) -> int | None:
+    """The NFL week being played now, if this league is in the current season."""
+    if str(nfl_state.get("season")) != str(league.get("season")):
+        return None
+    if nfl_state.get("season_type") not in ("regular", "post") or not nfl_state.get("week"):
+        return None
+    return int(nfl_state["week"])
+
+
+def add_current_opponents(table: pd.DataFrame, week_matchups: list[dict], week: int | None) -> pd.DataFrame:
+    """Add this week's opponent (roster id, team name, roster) to every team; blank with no opponent."""
+    table["current_week"] = week
+    if table.empty or not week_matchups:
+        table["opp_this_week_roster_id"] = None
+        table["opp_this_week_team"] = None
+        table["opp_this_week_players"] = [[] for _ in range(len(table))]
+        return table
+    opp = _pairings(week_matchups)
+    players_now = {m["roster_id"]: list(m.get("players") or []) for m in week_matchups}
+    names = dict(zip(table["roster_id"], table["team_name"]))
+    table["opp_this_week_roster_id"] = table["roster_id"].map(opp)
+    table["opp_this_week_team"] = table["opp_this_week_roster_id"].map(names)
+    table["opp_this_week_players"] = [players_now.get(o, []) if pd.notna(o) else []
+                                      for o in table["opp_this_week_roster_id"]]
+    return table
+
+
 def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict,
-                   projection_inputs: dict | None = None) -> pd.DataFrame:
+                   projection_inputs: dict | None = None,
+                   week_matchups: list[dict] | None = None) -> pd.DataFrame:
     """Playoff rows for a Standard league whose regular season is over and bracket is set."""
     if table.empty or table["competition"].iloc[0] != "Standard" or not has_playoffs(league):
         return pd.DataFrame()
@@ -1067,7 +1095,7 @@ def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict,
     same_season = str(nfl_state.get("season")) == str(league.get("season"))
     if same_season and nfl_state.get("week"):
         positions = get_player_positions() if projection_inputs else {}
-        for m in get_matchups(lid, int(nfl_state["week"])):
+        for m in (week_matchups if week_matchups is not None else get_matchups(lid, int(nfl_state["week"]))):
             week_points[m["roster_id"]] = round(m.get("points") or 0, 2)
             if projection_inputs:
                 week_proj[m["roster_id"]] = projected_team_points(m, league, projection_inputs, positions)
@@ -1175,7 +1203,22 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         def loader(lg, games_played, median):
             return remaining_fixtures(lg, games_played, median, weekly_rows)
         table = league_standings(league, members, rosters, ap, nfl_state, bracket, loader)
-        return table, build_gameweeks(weekly_rows, table), build_playoffs(league, table, nfl_state, proj_inputs)
+        week = current_week_number(league, nfl_state)
+        week_matchups = get_matchups(league["league_id"], week) if week and not table.empty else []
+        table = add_current_opponents(table, week_matchups, week)
+        playoffs = build_playoffs(league, table, nfl_state, proj_inputs, week_matchups if week else None)
+        # A head-to-head game that matters this week: Standard league still in its regular season,
+        # or a team playing a playoff / consolation bracket match this week (not a bye)
+        if not table.empty:
+            regular = (table["competition"] == "Standard") & table["playoff_status"].isin(
+                ["In position", "Chasing", "Clinched"])
+            in_bracket = set()
+            if playoffs is not None and not playoffs.empty:
+                live = playoffs[(playoffs["playing_this_week"] == "Yes") & playoffs["opponent_roster_id"].notna()]
+                in_bracket = set(live["roster_id"])
+            table["game_this_week"] = table["opp_this_week_roster_id"].notna() & (
+                regular | table["roster_id"].isin(in_bracket))
+        return table, build_gameweeks(weekly_rows, table), playoffs
 
     frames, week_frames, playoff_frames, failed = [], [], [], []
     with ThreadPoolExecutor(MAX_WORKERS) as pool:
