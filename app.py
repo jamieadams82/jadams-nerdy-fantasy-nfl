@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-18.2"
+EXPECTED_DATA_VERSION = "2026-12-20.1"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -565,6 +565,12 @@ if f_player:
     exp_all, n_all = int(has_player.sum()), len(df)
     q_mask = df["qualified_for_playoffs"] == "Yes"
     exp_q, n_q = int((has_player & q_mask).sum()), int(q_mask.sum())
+    # This week's opponents: only head-to-head games that matter this week
+    g_mask = df["game_this_week"].fillna(False).astype(bool) if "game_this_week" in df else pd.Series(False, index=df.index)
+    opp_has = g_mask & df["opp_this_week_players"].apply(lambda ps: f_player in (ps or []))
+    exp_opp, n_games = int(opp_has.sum()), int(g_mask.sum())
+    cur_week = (int(df["current_week"].dropna().iloc[0])
+                if "current_week" in df and df["current_week"].notna().any() else None)
     if only_player:
         df = df[has_player]
         has_player = has_player[has_player]
@@ -638,6 +644,13 @@ if f_player:
     pr[1].metric(f"Qualified teams with {player_name}", f"{exp_q} ({pct(exp_q, n_q)})" if n_q else "–",
                  help="Standard-competition teams qualified for the playoffs that have this player.")
     pr[1].caption(f"of {n_q} qualified teams" if n_q else "No qualified teams in view")
+    wk_label = f" (week {cur_week})" if cur_week else ""
+    pr[2].metric(f"Opponents with {player_name}{wk_label}",
+                 f"{exp_opp} ({pct(exp_opp, n_games)})" if n_games else "–",
+                 help="Your teams whose opponent THIS WEEK has this player. Counts only head-to-head games that "
+                      "matter: Standard leagues in their regular season, and playoff or consolation matches "
+                      "(not byes, and not points-only leagues).")
+    pr[2].caption(f"of {n_games} teams with a game this week" if n_games else "No head-to-head games this week")
 
 # Gameweek rows that match the sidebar filters (same users and leagues as the season view)
 wk = my_weeks
@@ -775,6 +788,17 @@ with tabs["Playoffs"]:
             pt[0].caption(f"of {n_alive} still alive")
             pt[1].metric(f"Playoff teams with {player_name}", f"{q_has} ({q_has / len(win):.0%})" if len(win) else "–")
             pt[1].caption(f"of {len(win)} in the playoffs")
+            opp_of = {(lid, rid): ps for lid, rid, ps in zip(my_teams["league_id"], my_teams["roster_id"],
+                                                              my_teams["opp_this_week_players"])} \
+                if "opp_this_week_players" in my_teams else {}
+            playing = win[(win["playoff_stage_status"] == "Playing") & win["opponent_roster_id"].notna()]
+            n_play = len(playing)
+            o_has = sum(f_player in (opp_of.get((lid, rid)) or [])
+                        for lid, rid in zip(playing["league_id"], playing["roster_id"]))
+            pt[2].metric(f"Playoff opponents with {player_name}" + week_txt,
+                         f"{o_has} ({o_has / n_play:.0%})" if n_play else "–",
+                         help="Teams playing a title-race match this week whose opponent has this player.")
+            pt[2].caption(f"of {n_play} playoff matches this week" if n_play else "No playoff matches this week")
         if show_cons:
             cons = po[po["bracket"] == "Consolation"]
             st.caption(f"Consolation bracket: {len(cons)} teams, "
@@ -1272,7 +1296,7 @@ with tab_export:
     st.write(f"{len(out)} rows with the current filters applied.")
     st.download_button("Download my leagues (CSV)", out.to_csv(index=False).encode(),
                        f"sleeper_standings_{season_label}.csv", "text/csv", type="primary")
-    full = standings[standings["league_id"].isin(df["league_id"])].drop(columns=["co_owner_ids", "players"], errors="ignore")
+    full = standings[standings["league_id"].isin(df["league_id"])].drop(columns=["co_owner_ids", "players", "opp_this_week_players"], errors="ignore")
     st.download_button("Download full league tables (CSV)", full.to_csv(index=False).encode(),
                        f"sleeper_full_standings_{season_label}.csv", "text/csv")
     if not wk.empty:
