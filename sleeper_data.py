@@ -25,11 +25,13 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-22.1"
+DATA_VERSION = "2026-12-22.2"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
 EXCLUDE_NAME_TEXT = "playoff"  # leagues whose name contains this are left out entirely
+# Leagues whose name contains any of these (capitals ignored) are also left out entirely
+EXCLUDE_NAME_CONTAINS = ["#championship and sb pod", "#conference week only"]
 # Specific leagues to leave out entirely (exact name; capitals and extra spaces ignored)
 EXCLUDE_LEAGUE_NAMES = {
     "Bestball Fast Draft Hub",
@@ -45,7 +47,10 @@ _EXCLUDED = {_norm(n) for n in EXCLUDE_LEAGUE_NAMES}
 
 
 def is_excluded(league_name: str | None) -> bool:
-    return EXCLUDE_NAME_TEXT in _norm(league_name) or _norm(league_name) in _EXCLUDED
+    n = _norm(league_name)
+    squashed = n.replace("# ", "#")        # treat "# Championship" like "#Championship"
+    return (EXCLUDE_NAME_TEXT in n or n in _EXCLUDED
+            or any(t in squashed for t in EXCLUDE_NAME_CONTAINS))
 MAX_WORKERS = 8 # Sleeper allows ~1000 calls/min; 8 parallel calls stays well inside that
 
 # One shared connection pool, with automatic retries for slow or dropped connections
