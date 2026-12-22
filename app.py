@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-20.1"
+EXPECTED_DATA_VERSION = "2026-12-22.1"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -747,6 +747,11 @@ with tabs["Playoffs"]:
     elif po.empty:
         st.info("No playoff teams match these filters.")
     else:
+        if "results_provisional" in po and (po["results_provisional"] == "Yes").any():
+            st.info("Sleeper hasn't recorded last week's playoff results yet, so the app has worked them out "
+                    "from the final scores (higher score wins; a tie goes to the better seed). They'll be "
+                    "replaced by Sleeper's official results once its bracket updates. A team showing *Through* "
+                    "is through to the next round with its opponent still to be set.")
         show_cons = st.toggle("Show consolation bracket", value=False,
                               help="Also show teams that missed the playoffs and are playing in the consolation "
                                    "bracket.")
