@@ -25,7 +25,7 @@ import pandas as pd
 import requests
 
 # Bumped whenever this file's outputs change; app.py checks it matches.
-DATA_VERSION = "2026-12-22.2"
+DATA_VERSION = "2026-12-24.1"
 
 BASE_URL = "https://api.sleeper.app/v1"
 SPORT = "nfl"
@@ -44,6 +44,39 @@ def _norm(name: str | None) -> str:
 
 
 _EXCLUDED = {_norm(n) for n in EXCLUDE_LEAGUE_NAMES}
+
+
+# Manual playoff formats, for leagues whose real playoffs differ from what is set up in Sleeper.
+# Key: league name (capitals and extra spaces ignored). Teams are matched by owner display name.
+# semi_finals are played in start_week; the winners meet in the final (and the losers in a 3rd place
+# game) the week after. Sleeper's own bracket and consolation bracket are ignored for these leagues.
+PLAYOFF_OVERRIDES = {
+    "lord dike": {
+        "start_week": 16,
+        "semi_finals": [["jamieadams", "WelshFFBaller"], ["AaronGPFF", "Drdre211"]],
+    },
+}
+
+
+def playoff_override(league: dict) -> dict | None:
+    return PLAYOFF_OVERRIDES.get(" ".join((league.get("name") or "").lower().split()))
+
+
+def override_bracket(ov: dict, table: pd.DataFrame) -> list[dict] | None:
+    """Build a Sleeper-style bracket from an override; None if a named team can't be found."""
+    who = {str(n).lower(): r for n, r in zip(table["owner_display_name"], table["roster_id"])}
+    who.update({str(n).lower(): r for n, r in zip(table["team_name"], table["roster_id"])})
+    pairs = [[who.get(str(x).lower()) for x in pair] for pair in ov["semi_finals"]]
+    if any(r is None for pair in pairs for r in pair):
+        return None
+    return [
+        {"m": 1, "r": 1, "t1": pairs[0][0], "t2": pairs[0][1], "w": None, "l": None},
+        {"m": 2, "r": 1, "t1": pairs[1][0], "t2": pairs[1][1], "w": None, "l": None},
+        {"m": 3, "r": 2, "p": 1, "t1": None, "t2": None, "t1_from": {"w": 1}, "t2_from": {"w": 2},
+         "w": None, "l": None},
+        {"m": 4, "r": 2, "p": 3, "t1": None, "t2": None, "t1_from": {"l": 1}, "t2_from": {"l": 2},
+         "w": None, "l": None},
+    ]
 
 
 def is_excluded(league_name: str | None) -> bool:
@@ -1162,7 +1195,14 @@ def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict,
     if not table["playoff_status"].isin(["Qualified", "Missed playoffs"]).any():
         return pd.DataFrame()            # regular season not finished: bracket is only a projection
     lid = league["league_id"]
-    winners, losers = get_winners_bracket(lid), get_losers_bracket(lid)
+    ov = playoff_override(league)
+    ov_bracket = override_bracket(ov, table) if ov else None
+    if ov_bracket:
+        league = {**league, "settings": {**(league.get("settings") or {}),
+                                          "playoff_week_start": ov["start_week"], "playoff_round_type": 0}}
+        winners, losers = ov_bracket, []
+    else:
+        winners, losers = get_winners_bracket(lid), get_losers_bracket(lid)
     seeds = dict(zip(table["roster_id"], table["current_position"]))
     score_cache: dict = {}
     winners, prov_w = resolve_bracket(winners, league, nfl_state, seeds, score_cache)
@@ -1203,6 +1243,7 @@ def build_playoffs(league: dict, table: pd.DataFrame, nfl_state: dict,
     po["opponent_seed"] = po["opponent_roster_id"].map(teams["current_position"])
     po["playoff_week"] = int(nfl_state.get("week") or 0) if same_season else None
     po["results_provisional"] = [("Yes" if (prov_w if b == "Winners" else prov_l) else "No") for b in po["bracket"]]
+    po["playoff_format"] = "Manual override" if ov_bracket else "Sleeper"
     for col in ["league_id", "league_name", "season", "competition", "league_format", "league_size",
                 "playoff_teams"]:
         po[col] = table[col].iloc[0]
@@ -1214,7 +1255,7 @@ PLAYOFF_COLUMNS = [
     "playoff_round", "playoff_stage_status", "still_alive", "playing_this_week", "playoff_week",
     "opponent_team", "opponent_seed", "points_this_week", "opponent_points_this_week",
     "projected_points", "opponent_projected_points", "projected_result", "projected_to_advance",
-    "results_provisional",
+    "results_provisional", "playoff_format",
     "league_size", "playoff_teams", "league_format",
 ]
 
@@ -1282,6 +1323,16 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
         def loader(lg, games_played, median):
             return remaining_fixtures(lg, games_played, median, weekly_rows)
         table = league_standings(league, members, rosters, ap, nfl_state, bracket, loader)
+        ov = playoff_override(league)
+        ov_teams = set()
+        if ov and not table.empty:
+            ob = override_bracket(ov, table)
+            if ob:
+                ov_teams = {ob[0]["t1"], ob[0]["t2"], ob[1]["t1"], ob[1]["t2"]}
+                q = table["roster_id"].isin(ov_teams)
+                table["qualified_for_playoffs"] = q.map({True: "Yes", False: "No"})
+                table["clinched_playoffs"] = q.map({True: "Yes", False: "No"})
+                table["playoff_status"] = q.map({True: "Qualified", False: "Missed playoffs"})
         week = current_week_number(league, nfl_state)
         week_matchups = get_matchups(league["league_id"], week) if week and not table.empty else []
         table = add_current_opponents(table, week_matchups, week)
@@ -1292,7 +1343,7 @@ def build_dataset(usernames: Iterable[str], seasons: int | Iterable[int], includ
             players_now = {x["roster_id"]: list(x.get("players") or []) for x in week_matchups}
             names = dict(zip(table["roster_id"], table["team_name"]))
             for i, rid in zip(table.index, table["roster_id"]):
-                if rid in bopp and pd.isna(table.at[i, "opp_this_week_roster_id"]):
+                if rid in bopp and (pd.isna(table.at[i, "opp_this_week_roster_id"]) or rid in ov_teams):
                     o = bopp[rid]
                     table.at[i, "opp_this_week_roster_id"] = o
                     table.at[i, "opp_this_week_team"] = names.get(o)
