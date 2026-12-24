@@ -13,7 +13,7 @@ import importlib
 
 import sleeper_data as sd
 
-EXPECTED_DATA_VERSION = "2026-12-22.2"
+EXPECTED_DATA_VERSION = "2026-12-24.1"
 
 # ---------------------------------------------------------------------------
 # Donation button – put your PayPal link between the quotes, e.g. "https://www.paypal.com/paypalme/yourname"
@@ -747,7 +747,13 @@ with tabs["Playoffs"]:
     elif po.empty:
         st.info("No playoff teams match these filters.")
     else:
-        if "results_provisional" in po and (po["results_provisional"] == "Yes").any():
+        if "playoff_format" in po and (po["playoff_format"] == "Manual override").any():
+            ov_names = ", ".join(sorted(po.loc[po["playoff_format"] == "Manual override", "league_name"].unique()))
+            st.caption(f"Manual playoff format: **{ov_names}**. The league's real playoffs differ from its Sleeper "
+                       "setup, so the app uses the agreed pairings instead of Sleeper's bracket and works out "
+                       "results from the scores.")
+        sleeper_fmt = po[po["playoff_format"] != "Manual override"] if "playoff_format" in po else po
+        if "results_provisional" in sleeper_fmt and (sleeper_fmt["results_provisional"] == "Yes").any():
             st.info("Sleeper hasn't recorded last week's playoff results yet, so the app has worked them out "
                     "from the final scores (higher score wins; a tie goes to the better seed). They'll be "
                     "replaced by Sleeper's official results once its bracket updates. A team showing *Through* "
